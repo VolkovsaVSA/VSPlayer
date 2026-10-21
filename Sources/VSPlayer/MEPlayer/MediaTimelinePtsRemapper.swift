@@ -6,24 +6,15 @@
 //
 
 import Foundation
-import Libavcodec
+import CoreMedia
 
-/// Rewrites video timestamps of a server-paced stream onto a continuous media timeline.
+/// Maps decoded video onto a continuous media timeline without changing compressed packets.
+/// With HLS segment metadata, EXTINF supplies the segment's media start and source PTS
+/// preserves every interval within it, including sparse fast-forward frames.
 ///
-/// Such a stream is produced per playback request: every segment opens its own timestamp
-/// range, so demuxer PTS/DTS jump at segment boundaries and cannot drive the playback clock.
-///
-/// - Time-compressed timestamps: when the server scales playback speed it packs several frames
-///   into one frame slot, and those deltas are preserved — the compression is exactly what makes
-///   the picture run faster. Forcing 1/fps would stretch the same frames back to 1x.
-/// - Sparse timestamps: a gap wider than a couple of frame slots is a segment discontinuity and
-///   collapses to ~1/fps, keeping the media timeline continuous.
-/// - Absent or out-of-range timestamps: some transports deliver `AV_NOPTS_VALUE` or garbage
-///   values, which cannot anchor a delta and fall back to ~1/fps. All tick arithmetic here is
-///   overflow-checked, since such input spans the whole `Int64` range.
-///
-/// Packets are never dropped here: discarding H.264 P-frames without their I-frame produces
-/// artifacts. The visible speed comes from the stream itself.
+/// Other server-paced sources keep the bounded PTS-delta fallback: small deltas are
+/// preserved, discontinuities and missing timestamps advance by one nominal frame.
+/// Each picture retains its original presentation time for the application's archive clock.
 final class MediaTimelinePtsRemapper: @unchecked Sendable {
     /// Deltas wider than this many frame slots are treated as segment discontinuities.
     private static let maxPreservedDeltaFrames: Int64 = 2
@@ -32,7 +23,7 @@ final class MediaTimelinePtsRemapper: @unchecked Sendable {
 
     private let lock = NSLock()
     private var nextPts: Int64 = 0
-    private var lastOriginalDts: Int64?
+    private var lastOriginalPts: Int64?
     private var cachedFrameDuration: Int64 = 0
     private var cachedTimebaseDen: Int32 = 0
     private var cachedTimebaseNum: Int32 = 0
@@ -41,7 +32,7 @@ final class MediaTimelinePtsRemapper: @unchecked Sendable {
     func reset() {
         lock.lock()
         nextPts = 0
-        lastOriginalDts = nil
+        lastOriginalPts = nil
         cachedFrameDuration = 0
         cachedTimebaseDen = 0
         cachedTimebaseNum = 0
@@ -49,49 +40,26 @@ final class MediaTimelinePtsRemapper: @unchecked Sendable {
         lock.unlock()
     }
 
-    func remapPacket(_ packet: Packet) {
-        guard packet.assetTrack.mediaType == .video,
-              let corePacket = packet.corePacket
-        else {
-            return
-        }
+    func remapFrame(_ frame: VideoVTBFrame) {
         lock.lock()
         defer { lock.unlock() }
-        let oneFrame = frameDurationTicksLocked(
-            timebase: packet.assetTrack.timebase,
-            fps: packet.assetTrack.nominalFrameRate
-        )
-        // `packet.timestamp` is filled from demuxer PTS/DTS in `assetTrack.didSet`
-        // before remap runs (see MEPlayerItem.reading).
-        let originalDts = packet.timestamp
-        let duration = durationTicksLocked(originalDts: originalDts, oneFrame: oneFrame)
-        corePacket.pointee.pts = nextPts
-        corePacket.pointee.dts = nextPts
-        corePacket.pointee.duration = duration
-        packet.timestamp = nextPts
-        packet.duration = duration
-        advanceLocked(by: duration)
-        // An absent timestamp must not anchor the next delta.
-        lastOriginalDts = Self.isUsableTimestamp(originalDts) ? originalDts : nil
-    }
-
-    /// Prefer the remapped packet timeline for decoded frames: `best_effort_timestamp` may
-    /// restore the original segment timestamps.
-    func timestampForDecodedFrame(packet: Packet, fallbackDuration: Int64) -> (timestamp: Int64, duration: Int64) {
-        let duration: Int64
-        if packet.duration > 0 {
-            duration = packet.duration
-        } else if fallbackDuration > 0 {
-            duration = fallbackDuration
-        } else {
-            lock.lock()
-            duration = frameDurationTicksLocked(
-                timebase: packet.assetTrack.timebase,
-                fps: packet.assetTrack.nominalFrameRate
-            )
-            lock.unlock()
+        let oneFrame = frameDurationTicksLocked(timebase: frame.timebase, fps: frame.fps)
+        let originalPts = frame.timestamp
+        frame.sourceTime = frame.cmtime
+        if let segment = frame.hlsSegment {
+            // EXTINF defines the media timeline. Preserve sparse fast-forward frames and
+            // variable frame intervals inside a segment instead of collapsing their PTS.
+            let time = segment.mediaTime + frame.cmtime - segment.startTime
+            frame.timestamp = CMTimeConvertScale(time, timescale: frame.timebase.den,
+                                                method: .roundTowardZero).value / Int64(frame.timebase.num)
+            if frame.duration <= 0 { frame.duration = oneFrame }
+            return
         }
-        return (packet.timestamp, duration)
+        let duration = durationTicksLocked(originalPts: originalPts, oneFrame: oneFrame)
+        frame.timestamp = nextPts
+        frame.duration = duration
+        advanceLocked(by: duration)
+        lastOriginalPts = Self.isUsableTimestamp(originalPts) ? originalPts : nil
     }
 
     /// Restarts the timeline instead of trapping if the accumulation ever leaves `Int64`.
@@ -100,11 +68,11 @@ final class MediaTimelinePtsRemapper: @unchecked Sendable {
         nextPts = overflow ? 0 : advanced
     }
 
-    private func durationTicksLocked(originalDts: Int64, oneFrame: Int64) -> Int64 {
-        guard let lastOriginalDts, Self.isUsableTimestamp(originalDts), originalDts > lastOriginalDts else {
+    private func durationTicksLocked(originalPts: Int64, oneFrame: Int64) -> Int64 {
+        guard let lastOriginalPts, Self.isUsableTimestamp(originalPts), originalPts > lastOriginalPts else {
             return oneFrame
         }
-        let (delta, deltaOverflow) = originalDts.subtractingReportingOverflow(lastOriginalDts)
+        let (delta, deltaOverflow) = originalPts.subtractingReportingOverflow(lastOriginalPts)
         let (maxPreserved, maxPreservedOverflow) = oneFrame.multipliedReportingOverflow(by: Self.maxPreservedDeltaFrames)
         guard !deltaOverflow, !maxPreservedOverflow, delta <= maxPreserved else {
             return oneFrame

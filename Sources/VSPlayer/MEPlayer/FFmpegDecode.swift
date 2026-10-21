@@ -11,6 +11,7 @@ import Libavcodec
 
 class FFmpegDecode: DecodeProtocol {
     private let options: VSOptions
+    private let assetTrack: FFmpegAssetTrack
     private var coreFrame: UnsafeMutablePointer<AVFrame>? = av_frame_alloc()
     private var codecContext: UnsafeMutablePointer<AVCodecContext>?
     private var bestEffortTimestamp = Int64(0)
@@ -19,6 +20,7 @@ class FFmpegDecode: DecodeProtocol {
     private let seekByBytes: Bool
     required init(assetTrack: FFmpegAssetTrack, options: VSOptions) {
         self.options = options
+        self.assetTrack = assetTrack
         seekByBytes = assetTrack.seekByBytes
         do {
             codecContext = try assetTrack.createContext(options: options)
@@ -39,22 +41,38 @@ class FFmpegDecode: DecodeProtocol {
             return
         }
         // properties only becomes FF_CODEC_PROPERTY_CLOSED_CAPTIONS after avcodec_send_packet
-        if packet.assetTrack.mediaType == .video {
-            if Int32(codecContext.pointee.properties) & FF_CODEC_PROPERTY_CLOSED_CAPTIONS != 0, packet.assetTrack.closedCaptionsTrack == nil {
+        if assetTrack.mediaType == .video {
+            if Int32(codecContext.pointee.properties) & FF_CODEC_PROPERTY_CLOSED_CAPTIONS != 0, assetTrack.closedCaptionsTrack == nil {
                 var codecpar = AVCodecParameters()
                 codecpar.codec_type = AVMEDIA_TYPE_SUBTITLE
                 codecpar.codec_id = AV_CODEC_ID_EIA_608
                 if let subtitleAssetTrack = FFmpegAssetTrack(codecpar: codecpar) {
                     subtitleAssetTrack.name = "Closed Captions"
-                    subtitleAssetTrack.startTime = packet.assetTrack.startTime
-                    subtitleAssetTrack.timebase = packet.assetTrack.timebase
+                    subtitleAssetTrack.startTime = assetTrack.startTime
+                    subtitleAssetTrack.timebase = assetTrack.timebase
                     let subtitle = SyncPlayerItemTrack<SubtitleFrame>(mediaType: .subtitle, frameCapacity: 255, options: options)
                     subtitleAssetTrack.subtitle = subtitle
-                    packet.assetTrack.closedCaptionsTrack = subtitleAssetTrack
+                    assetTrack.closedCaptionsTrack = subtitleAssetTrack
                     subtitle.decode()
                 }
             }
         }
+        receiveFrames(packet: packet, completionHandler: completionHandler)
+    }
+
+    func drain(completionHandler: @escaping (Result<MEFrame, Error>) -> Void) {
+        guard let codecContext else { return }
+        // EOF must release delayed pictures; flush_buffers would discard them.
+        let result = avcodec_send_packet(codecContext, nil)
+        guard result >= 0 || result == AVError.eof.code else {
+            completionHandler(.failure(NSError(errorCode: .codecVideoReceiveFrame, avErrorCode: result)))
+            return
+        }
+        receiveFrames(packet: nil, completionHandler: completionHandler)
+    }
+
+    private func receiveFrames(packet: Packet?, completionHandler: @escaping (Result<MEFrame, Error>) -> Void) {
+        guard let codecContext else { return }
         while true {
             let result = avcodec_receive_frame(codecContext, coreFrame)
             if result == 0, let inputFrame = coreFrame {
@@ -66,11 +84,11 @@ class FFmpegDecode: DecodeProtocol {
                     for i in 0 ..< inputFrame.pointee.nb_side_data {
                         if let sideData = inputFrame.pointee.side_data[Int(i)]?.pointee {
                             if sideData.type == AV_FRAME_DATA_A53_CC {
-                                if let closedCaptionsTrack = packet.assetTrack.closedCaptionsTrack,
+                                if let closedCaptionsTrack = assetTrack.closedCaptionsTrack,
                                    let subtitle = closedCaptionsTrack.subtitle
                                 {
                                     let closedCaptionsPacket = Packet()
-                                    if let corePacket = packet.corePacket {
+                                    if let corePacket = packet?.corePacket {
                                         closedCaptionsPacket.corePacket?.pointee.pts = corePacket.pointee.pts
                                         closedCaptionsPacket.corePacket?.pointee.dts = corePacket.pointee.dts
                                         closedCaptionsPacket.corePacket?.pointee.pos = corePacket.pointee.pos
@@ -138,8 +156,9 @@ class FFmpegDecode: DecodeProtocol {
                     do {
                         var frame = try frameChange.change(avframe: avframe)
                         if let videoFrame = frame as? VideoVTBFrame, let pixelBuffer = videoFrame.corePixelBuffer {
+                            videoFrame.hlsSegment = HlsSegment(metadata: toDictionary(avframe.pointee.metadata))
                             if let pixelBuffer = pixelBuffer as? PixelBuffer {
-                                pixelBuffer.formatDescription = packet.assetTrack.formatDescription
+                                pixelBuffer.formatDescription = assetTrack.formatDescription
                             }
                             if displayData != nil || contentData != nil || ambientViewingEnvironment != nil {
                                 videoFrame.edrMetaData = EDRMetaData(displayData: displayData, contentData: contentData, ambientViewingEnvironment: ambientViewingEnvironment)
@@ -147,33 +166,22 @@ class FFmpegDecode: DecodeProtocol {
                         }
                         frame.timebase = filter.timebase
                         //                frame.timebase = Timebase(avframe.pointee.time_base)
-                        frame.size = packet.size
-                        frame.position = packet.position
+                        frame.size = packet?.size ?? 0
+                        frame.position = packet?.position ?? -1
                         frame.duration = avframe.pointee.duration
                         if frame.duration == 0, avframe.pointee.sample_rate != 0, frame.timebase.num != 0 {
                             frame.duration = Int64(avframe.pointee.nb_samples) * Int64(frame.timebase.den) / (Int64(avframe.pointee.sample_rate) * Int64(frame.timebase.num))
                         }
-                        if options.isServerPacedStream, packet.assetTrack.mediaType == .video {
-                            let remapped = options.mediaTimelinePtsRemapper.timestampForDecodedFrame(
-                                packet: packet,
-                                fallbackDuration: frame.duration
-                            )
-                            frame.timestamp = remapped.timestamp
-                            frame.duration = remapped.duration
-                            bestEffortTimestamp = remapped.timestamp &+ remapped.duration
-                        } else {
-                            var timestamp = avframe.pointee.best_effort_timestamp
-                            if timestamp < 0 {
-                                timestamp = avframe.pointee.pts
-                            }
-                            if timestamp < 0 {
-                                timestamp = avframe.pointee.pkt_dts
-                            }
-                            if timestamp < 0 {
-                                timestamp = bestEffortTimestamp
-                            }
-                            frame.timestamp = timestamp
-                            bestEffortTimestamp = timestamp &+ frame.duration
+                        var timestamp = avframe.pointee.best_effort_timestamp
+                        if timestamp < 0 { timestamp = avframe.pointee.pts }
+                        if timestamp < 0 { timestamp = avframe.pointee.pkt_dts }
+                        if timestamp < 0 { timestamp = bestEffortTimestamp }
+                        frame.timestamp = timestamp
+                        bestEffortTimestamp = timestamp &+ frame.duration
+                        if options.isServerPacedStream, let videoFrame = frame as? VideoVTBFrame {
+                            // Decode in source PTS/DTS order. Rewriting packets or assigning
+                            // the current packet's PTS to a delayed frame breaks B-frame timing.
+                            options.mediaTimelinePtsRemapper.remapFrame(videoFrame)
                         }
                         completionHandler(.success(frame))
                     } catch {
@@ -182,14 +190,14 @@ class FFmpegDecode: DecodeProtocol {
                 }
             } else {
                 if result == AVError.eof.code {
-                    avcodec_flush_buffers(codecContext)
                     break
                 } else if result == AVError.tryAgain.code {
                     break
                 } else {
-                    let error = NSError(errorCode: packet.assetTrack.mediaType == .audio ? .codecAudioReceiveFrame : .codecVideoReceiveFrame, avErrorCode: result)
+                    let error = NSError(errorCode: assetTrack.mediaType == .audio ? .codecAudioReceiveFrame : .codecVideoReceiveFrame, avErrorCode: result)
                     VSLog(error)
                     completionHandler(.failure(error))
+                    break
                 }
             }
         }

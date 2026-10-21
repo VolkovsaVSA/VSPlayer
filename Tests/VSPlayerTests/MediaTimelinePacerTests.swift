@@ -91,6 +91,24 @@ final class MediaTimelinePacerTests: XCTestCase {
     }
 
     /// Feeds a full second of frames tick by tick and checks how far media time advanced.
+    func testNormalSpeedKeepsEveryFrameWhenDisplayTicksDoNotAlign() {
+        var pacer = MediaTimelinePacer()
+        var frameIndex = 0
+        for tick in 0 ... 60 {
+            let time = Double(frameIndex) / 25
+            let decision = pacer.decide(frameTime: time, now: Double(tick) / 60, dropLateFrames: false).0
+            XCTAssertNotEqual(decision, .discard)
+            if decision == .present { frameIndex += 1 }
+        }
+        XCTAssertEqual(frameIndex, 26)
+    }
+
+    func testNormalSpeedDoesNotDiscardFramesAfterAShortStall() {
+        var pacer = MediaTimelinePacer()
+        _ = pacer.decide(frameTime: 0, now: 0, dropLateFrames: false)
+        XCTAssertEqual(pacer.decide(frameTime: 0.04, now: 0.4, dropLateFrames: false).0, .present)
+    }
+
     private func assertMediaRate(
         mediaFPS: Double,
         displayHz: Double,

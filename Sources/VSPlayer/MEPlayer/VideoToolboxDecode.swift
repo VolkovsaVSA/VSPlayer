@@ -43,6 +43,12 @@ class VideoToolboxDecode: DecodeProtocol {
                 ._EnableAsynchronousDecompression,
             ]
             var flagOut = VTDecodeInfoFlags.frameDropped
+            var metadata: OpaquePointer?
+            var metadataSize = 0
+            let data = av_packet_get_side_data(packet.corePacket, AV_PKT_DATA_STRINGS_METADATA, &metadataSize)
+            av_packet_unpack_dictionary(data, metadataSize, &metadata)
+            let segment = HlsSegment(metadata: toDictionary(metadata))
+            av_dict_free(&metadata)
             let timestamp = packet.timestamp
             let packetFlags = corePacket.flags
             let duration = corePacket.duration
@@ -74,6 +80,10 @@ class VideoToolboxDecode: DecodeProtocol {
                 frame.duration = duration
                 frame.size = size
                 self.lastPosition += frame.duration
+                frame.hlsSegment = segment
+                if self.options.isServerPacedStream {
+                    self.options.mediaTimelinePtsRemapper.remapFrame(frame)
+                }
                 completionHandler(.success(frame))
             }
             if status == noErr {
@@ -91,6 +101,11 @@ class VideoToolboxDecode: DecodeProtocol {
         } catch {
             completionHandler(.failure(error))
         }
+    }
+
+    func drain(completionHandler _: @escaping (Result<MEFrame, Error>) -> Void) {
+        VTDecompressionSessionFinishDelayedFrames(session.decompressionSession)
+        VTDecompressionSessionWaitForAsynchronousFrames(session.decompressionSession)
     }
 
     func doFlushCodec() {

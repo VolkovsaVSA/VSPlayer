@@ -13,10 +13,12 @@ protocol PlayerItemTrackProtocol: CapacityProtocol, AnyObject {
     // Whether seamless looping is enabled
     var isLoopModel: Bool { get set }
     var isEndOfFile: Bool { get set }
+    var isFinished: Bool { get }
     var delegate: CodecCapacityDelegate? { get set }
     func decode()
     func seek(time: TimeInterval)
     func putPacket(packet: Packet)
+    func finish()
 //    func getOutputRender<Frame: ObjectQueueItem>(where predicate: ((Frame) -> Bool)?) -> Frame?
     func shutdown()
 }
@@ -33,6 +35,7 @@ class SyncPlayerItemTrack<Frame: MEFrame>: PlayerItemTrackProtocol, CustomString
         }
     }
 
+    var isFinished: Bool { state == .finished }
     var isEndOfFile: Bool = false
     var packetCount: Int { 0 }
     let description: String
@@ -101,6 +104,36 @@ class SyncPlayerItemTrack<Frame: MEFrame>: PlayerItemTrackProtocol, CustomString
         return outputFecthRender
     }
 
+    func finish() {
+        isEndOfFile = true
+        finishDecoding()
+    }
+
+    fileprivate func finishDecoding() {
+        for decoder in decoderMap.values {
+            decoder.drain { [weak self] result in
+                guard let self else { return }
+                do {
+                    self.enqueue(try result.get())
+                } catch {
+                    VSLog("Decoder drain failed: \(error)")
+                    self.state = .failed
+                }
+            }
+        }
+        if state == .decoding { state = .finished }
+    }
+
+    private func enqueue(_ frame: MEFrame) {
+        guard state != .flush, state != .closed else { return }
+        if seekTime > 0 {
+            let timestamp = frame.timestamp + frame.duration
+            if timestamp <= 0 || frame.timebase.cmtime(for: timestamp).seconds < seekTime { return }
+            seekTime = 0
+        }
+        if let frame = frame as? Frame { outputRenderQueue.push(frame) }
+    }
+
     func shutdown() {
         if state == .idle {
             return
@@ -129,6 +162,7 @@ class SyncPlayerItemTrack<Frame: MEFrame>: PlayerItemTrackProtocol, CustomString
         lastPacketBytes += packet.size
         let decoder = decoderMap.value(for: packet.assetTrack.trackID, default: makeDecode(assetTrack: packet.assetTrack))
 //        var startTime = CACurrentMediaTime()
+        outputRenderQueue.fps = packet.assetTrack.nominalFrameRate
         decoder.decodeFrame(from: packet) { [weak self] result in
             guard let self else {
                 return
@@ -139,22 +173,7 @@ class SyncPlayerItemTrack<Frame: MEFrame>: PlayerItemTrackProtocol, CustomString
 //                    startTime = CACurrentMediaTime()
 //                }
                 let frame = try result.get()
-                if self.state == .flush || self.state == .closed {
-                    return
-                }
-                if self.seekTime > 0 {
-                    let timestamp = frame.timestamp + frame.duration
-//                    VSLog("seektime \(self.seekTime), frame \(frame.seconds), mediaType \(packet.assetTrack.mediaType)")
-                    if timestamp <= 0 || frame.timebase.cmtime(for: timestamp).seconds < self.seekTime {
-                        return
-                    } else {
-                        self.seekTime = 0.0
-                    }
-                }
-                if let frame = frame as? Frame {
-                    self.outputRenderQueue.push(frame)
-                    self.outputRenderQueue.fps = packet.assetTrack.nominalFrameRate
-                }
+                self.enqueue(frame)
             } catch {
                 VSLog("Decoder did Failed : \(error)")
                 if decoder is VideoToolboxDecode {
@@ -187,7 +206,7 @@ final class AsyncPlayerItemTrack<Frame: MEFrame>: SyncPlayerItemTrack<Frame> {
         didSet {
             if isLoopModel {
                 loopPacketQueue = CircularBuffer<Packet>()
-                isEndOfFile = true
+                finish()
             } else {
                 if let loopPacketQueue {
                     packetQueue.shutdown()
@@ -216,6 +235,14 @@ final class AsyncPlayerItemTrack<Frame: MEFrame>: SyncPlayerItemTrack<Frame> {
         }
     }
 
+    override func finish() {
+        guard !isEndOfFile else { return }
+        isEndOfFile = true
+        // A packet without a track marks EOF and wakes the waiting decoder without
+        // discarding any packets already queued ahead of it.
+        packetQueue.push(Packet())
+    }
+
     override func decode() {
         isEndOfFile = false
         guard operationQueue.operationCount == 0 else { return }
@@ -232,7 +259,6 @@ final class AsyncPlayerItemTrack<Frame: MEFrame>: SyncPlayerItemTrack<Frame> {
 
     private func decodeThread() {
         state = .decoding
-        isEndOfFile = false
         decoderMap.values.forEach { $0.decode() }
         outerLoop: while !decodeOperation.isCancelled {
             switch state {
@@ -246,15 +272,13 @@ final class AsyncPlayerItemTrack<Frame: MEFrame>: SyncPlayerItemTrack<Frame> {
                 decoderMap.values.forEach { $0.doFlushCodec() }
                 state = .decoding
             case .decoding:
-                if isEndOfFile, packetQueue.count == 0 {
-                    state = .finished
+                guard let packet = packetQueue.pop(wait: true), state != .flush, state != .closed else {
+                    continue
+                }
+                if packet.assetTrack == nil {
+                    finishDecoding()
                 } else {
-                    guard let packet = packetQueue.pop(wait: true), state != .flush, state != .closed else {
-                        continue
-                    }
-                    autoreleasepool {
-                        doDecode(packet: packet)
-                    }
+                    autoreleasepool { doDecode(packet: packet) }
                 }
             }
         }
@@ -293,6 +317,7 @@ public extension Dictionary {
 protocol DecodeProtocol {
     func decode()
     func decodeFrame(from packet: Packet, completionHandler: @escaping (Result<MEFrame, Error>) -> Void)
+    func drain(completionHandler: @escaping (Result<MEFrame, Error>) -> Void)
     func doFlushCodec()
     func shutdown()
 }

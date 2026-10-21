@@ -56,6 +56,8 @@ open class VSOptions {
     /// Video PTS are remapped onto a continuous timeline and playback is paced against wall time
     /// instead of the main clock. Ordinary live and VOD streams must keep this `false`.
     public var isServerPacedStream = false
+    /// Called on the render thread (main thread for MetalPlayView).
+    public var onVideoFrameRendered: ((VideoFrameTiming) -> Void)?
     /// Playback speed the server applied to a `isServerPacedStream` stream: how many seconds of
     /// source it packs into one second of media time. Values below 1 (slow motion) are supported;
     /// pacing itself is speed-agnostic, the factor only sizes the decoded-frame queue and is
@@ -393,7 +395,7 @@ open class VSOptions {
         // whole frame and runs playback fast (see MediaTimelinePacer).
         if isServerPacedStream {
             videoClockDelayCount = 0
-            let (decision, diff) = mediaTimelinePacer.decide(frameTime: nextVideoTime, now: wallClock())
+            let (decision, diff) = mediaTimelinePacer.decide(frameTime: nextVideoTime, now: wallClock(), dropLateFrames: streamSpeedFactor > 1)
             switch decision {
             case .wait:
                 return (diff, .remain)

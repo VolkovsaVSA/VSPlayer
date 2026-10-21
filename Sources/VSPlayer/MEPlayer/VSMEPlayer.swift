@@ -155,6 +155,7 @@ private extension VSMEPlayer {
             guard let self else { return }
             let isPaused = !(self.playbackState == .playing && self.loadState == .playable)
             if isPaused {
+                self.options.mediaTimelinePacer.reset()
                 self.audioOutput.pause()
                 self.videoOutput?.pause()
             } else {

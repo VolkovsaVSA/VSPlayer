@@ -45,7 +45,7 @@ struct MediaTimelinePacer {
     }
 
     /// - Returns: what to do with the frame and its offset from the target media time.
-    mutating func decide(frameTime: TimeInterval, now: TimeInterval) -> (Decision, TimeInterval) {
+    mutating func decide(frameTime: TimeInterval, now: TimeInterval, dropLateFrames: Bool = true) -> (Decision, TimeInterval) {
         guard let mediaAnchor else {
             anchor(frameTime: frameTime, now: now)
             return (.present, 0)
@@ -58,7 +58,7 @@ struct MediaTimelinePacer {
         if diff > Self.tolerance {
             return (.wait, diff)
         }
-        if diff < -Self.tolerance {
+        if dropLateFrames, diff < -Self.tolerance {
             return (.discard, diff)
         }
         return (.present, diff)

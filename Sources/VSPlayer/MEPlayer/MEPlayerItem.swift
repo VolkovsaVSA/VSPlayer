@@ -38,7 +38,7 @@ public final class MEPlayerItem: Sendable {
     private var rateDiagnostics = PlaybackRateDiagnostics()
     private var allPlayerItemTracks = [PlayerItemTrackProtocol]()
     private var maxFrameDuration = 10.0
-    private var videoAudioTracks = [CapacityProtocol]()
+    private var videoAudioTracks = [PlayerItemTrackProtocol]()
     private var videoTrack: SyncPlayerItemTrack<VideoVTBFrame>?
     private var audioTrack: SyncPlayerItemTrack<AudioFrame>?
     private(set) var assetTracks = [FFmpegAssetTrack]()
@@ -241,15 +241,10 @@ extension MEPlayerItem {
         options.findTime = CACurrentMediaTime()
         options.formatName = String(cString: formatCtx.pointee.iformat.pointee.name)
         seekByBytes = (flags & AVFMT_NO_BYTE_SEEK == 0) && (flags & AVFMT_TS_DISCONT != 0) && options.formatName != "ogg"
-        if options.isServerPacedStream {
-            startTime = .zero
-            videoClock.time = startTime
-            audioClock.time = startTime
-        } else if formatCtx.pointee.start_time != Int64.min {
-            startTime = CMTime(value: formatCtx.pointee.start_time, timescale: AV_TIME_BASE)
-            videoClock.time = startTime
-            audioClock.time = startTime
-        }
+        startTime = options.isServerPacedStream || formatCtx.pointee.start_time == Int64.min
+            ? .zero : CMTime(value: formatCtx.pointee.start_time, timescale: AV_TIME_BASE)
+        videoClock.time = startTime
+        audioClock.time = startTime
         options.mediaTimelinePtsRemapper.reset()
         options.mediaTimelinePacer.reset()
         rateDiagnostics.reset()
@@ -616,9 +611,6 @@ extension MEPlayerItem {
             if let first, first.isEnabled {
                 packet.assetTrack = first
                 if first.mediaType == .video {
-                    if options.isServerPacedStream {
-                        options.mediaTimelinePtsRemapper.remapPacket(packet)
-                    }
                     if options.readVideoTime == 0 {
                         options.readVideoTime = CACurrentMediaTime()
                     }
@@ -638,7 +630,7 @@ extension MEPlayerItem {
                     allPlayerItemTracks.forEach { $0.isLoopModel = true }
                     _ = av_seek_frame(formatCtx, -1, startTime.value, AVSEEK_FLAG_BACKWARD)
                 } else {
-                    allPlayerItemTracks.forEach { $0.isEndOfFile = true }
+                    allPlayerItemTracks.forEach { $0.finish() }
                     state = .finished
                 }
             } else {
@@ -791,7 +783,7 @@ extension MEPlayerItem: CodecCapacityDelegate {
         if track.mediaType == .audio {
             isAudioStalled = true
         }
-        let allSatisfy = videoAudioTracks.allSatisfy { $0.isEndOfFile && $0.frameCount == 0 && $0.packetCount == 0 }
+        let allSatisfy = videoAudioTracks.allSatisfy { $0.isFinished && $0.frameCount == 0 && $0.packetCount == 0 }
         if allSatisfy {
             delegate?.sourceDidFinished()
             timer.fireDate = Date.distantFuture
@@ -855,6 +847,16 @@ extension MEPlayerItem: OutputRenderSourceDelegate {
         }
     }
 
+    public func setVideo(frame: VideoVTBFrame) {
+        setVideo(time: frame.cmtime, position: frame.position)
+        let sourceTime = frame.sourceTime ?? frame.cmtime
+        options.onVideoFrameRendered?(VideoFrameTiming(
+            sourceTime: sourceTime,
+            duration: frame.timebase.cmtime(for: frame.duration),
+            hlsSegment: frame.hlsSegment
+        ))
+    }
+
     public func setVideo(time: CMTime, position: Int64) {
 //        print("[video] video interval \(CACurrentMediaTime() - videoClock.lastMediaTime) video diff \(time.seconds - videoClock.time.seconds)")
         videoClock.time = time
@@ -908,7 +910,7 @@ extension MEPlayerItem: OutputRenderSourceDelegate {
         }
         var frame = videoTrack.getOutputRender(where: predicate)
         var droppedInTick = 0
-        if !force, options.isServerPacedStream {
+        if !force, options.isServerPacedStream, options.streamSpeedFactor > 1 {
             // A speed-scaled stream may hold more frames per media-second than the display link
             // can present. Discard, inside the same tick, every frame that is already behind the
             // pacer target; the loop stops on the first frame that is due or still ahead.

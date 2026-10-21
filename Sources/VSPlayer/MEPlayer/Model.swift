@@ -33,6 +33,61 @@ public protocol OutputRenderSourceDelegate: AnyObject {
     func getAudioOutputRender() -> AudioFrame?
     func setAudio(time: CMTime, position: Int64)
     func setVideo(time: CMTime, position: Int64)
+    func setVideo(frame: VideoVTBFrame)
+}
+
+public extension OutputRenderSourceDelegate {
+    func setVideo(frame: VideoVTBFrame) {
+        setVideo(time: frame.cmtime, position: frame.position)
+    }
+}
+
+/// Timing of a picture submitted to the video output, rather than a polling tick.
+public struct VideoFrameTiming {
+    /// Source presentation time, before any normalization for playback.
+    public let sourceTime: CMTime
+    public let duration: CMTime
+    public let hlsSegment: HlsSegment?
+
+    public init(sourceTime: CMTime, duration: CMTime, hlsSegment: HlsSegment? = nil) {
+        self.sourceTime = sourceTime
+        self.duration = duration
+        self.hlsSegment = hlsSegment
+    }
+}
+
+/// Metadata carried by the actual MPEG-TS packet, retained through decoder reordering.
+public struct HlsSegment: Equatable {
+    public let sequence: Int64
+    public let title: String
+    public let startTime: CMTime
+    public let mediaTime: CMTime
+    public let duration: CMTime
+
+    public init(sequence: Int64, title: String, startTime: CMTime, mediaTime: CMTime, duration: CMTime) {
+        self.sequence = sequence
+        self.title = title
+        self.startTime = startTime
+        self.mediaTime = mediaTime
+        self.duration = duration
+    }
+
+    init?(metadata: [String: String]) {
+        guard let title = metadata["hls_segment_title"],
+              let sequence = metadata["hls_segment_sequence"].flatMap(Int64.init),
+              let start = metadata["hls_segment_start_pts"].flatMap(Int64.init),
+              let numerator = metadata["hls_segment_time_base_num"].flatMap(Int64.init), numerator > 0,
+              let denominator = metadata["hls_segment_time_base_den"].flatMap(Int32.init), denominator > 0,
+              let media = metadata["hls_segment_media_time_us"].flatMap(Int64.init),
+              let duration = metadata["hls_segment_duration_us"].flatMap(Int64.init)
+        else { return nil }
+        let (value, overflow) = start.multipliedReportingOverflow(by: numerator)
+        guard !overflow else { return nil }
+        self.init(sequence: sequence, title: title,
+                  startTime: CMTime(value: value, timescale: denominator),
+                  mediaTime: CMTime(value: media, timescale: 1_000_000),
+                  duration: CMTime(value: duration, timescale: 1_000_000))
+    }
 }
 
 protocol CodecCapacityDelegate: AnyObject {
@@ -418,6 +473,8 @@ public final class AudioFrame: MEFrame {
 }
 
 public final class VideoVTBFrame: MEFrame {
+    var sourceTime: CMTime?
+    var hlsSegment: HlsSegment?
     public var timebase = Timebase.defaultValue
     // The duration of interlaced video is inaccurate, it is simply halved
     public var duration: Int64 = 0

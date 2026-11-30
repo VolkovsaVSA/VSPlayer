@@ -69,6 +69,19 @@ final class MediaTimelinePtsRemapperTests: XCTestCase {
         }
     }
 
+    func testSparseFramesKeepTheirSpacingAndAnUntaggedFrameContinuesFromTheLastPicture() {
+        let remapper = MediaTimelinePtsRemapper()
+        let segment = HlsSegment(sequence: 4, title: "preview", startTime: CMTime(value: 8, timescale: 1),
+                                 mediaTime: CMTime(value: 2, timescale: 1), duration: CMTime(value: 1, timescale: 1))
+        let frames = [frame(720_000, fps: 20), frame(765_000, fps: 20), frame(769_500, fps: 20)]
+        frames[0].hlsSegment = segment
+        frames[1].hlsSegment = segment
+
+        frames.forEach(remapper.remapFrame)
+
+        XCTAssertEqual(frames.map(\.timestamp), [180_000, 225_000, 229_500])
+    }
+
     private func frame(_ pts: Int64, fps: Float = 25, denominator: Int32 = 90_000) -> VideoVTBFrame {
         let picture = VideoVTBFrame(fps: fps, isDovi: false)
         picture.timebase = Timebase(num: 1, den: denominator)

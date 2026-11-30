@@ -49,16 +49,15 @@ final class MediaTimelinePtsRemapper: @unchecked Sendable {
         if let segment = frame.hlsSegment {
             // EXTINF defines the media timeline. Preserve sparse fast-forward frames and
             // variable frame intervals inside a segment instead of collapsing their PTS.
-            let time = segment.mediaTime + frame.cmtime - segment.startTime
-            frame.timestamp = CMTimeConvertScale(time, timescale: frame.timebase.den,
-                                                method: .roundTowardZero).value / Int64(frame.timebase.num)
+            let time = segment.mediaTime + (frame.cmtime - segment.startTime)
+            nextPts = CMTimeConvertScale(time, timescale: frame.timebase.den,
+                                         method: .roundTowardZero).value / Int64(frame.timebase.num)
             if frame.duration <= 0 { frame.duration = oneFrame }
-            return
+        } else {
+            frame.duration = durationTicksLocked(originalPts: originalPts, oneFrame: oneFrame)
         }
-        let duration = durationTicksLocked(originalPts: originalPts, oneFrame: oneFrame)
         frame.timestamp = nextPts
-        frame.duration = duration
-        advanceLocked(by: duration)
+        advanceLocked(by: frame.duration)
         lastOriginalPts = Self.isUsableTimestamp(originalPts) ? originalPts : nil
     }
 

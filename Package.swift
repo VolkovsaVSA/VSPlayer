@@ -43,9 +43,6 @@ let package = Package(
 )
 
 package.dependencies += [
-    // Forked FFmpegKit (kingslay/FFmpegKit @ 6.1.3) with a single fix: the invalid
-    // CFBundleIdentifier of `libshaderc_combined` is sanitized (`_` -> `-`) so Xcode /
-    // App Store validation passes without a runtime build-phase workaround.
-    //
-    .package(url: "https://github.com/VolkovsaVSA/FFmpegKit.git", exact: "6.1.3"),
+    // Exposes the MPEG-TS segment origin on decoded HLS frames when requested.
+    .package(url: "https://github.com/a-kachurin/FFmpegKit.git", revision: "3f338fc7980d6881e64cf9756b5d5e65bfcd760b"),
 ]

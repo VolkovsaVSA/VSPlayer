@@ -4,7 +4,24 @@ import XCTest
 
 final class FFmpegDrainTests: XCTestCase {
     func testEOFDeliversDelayedBFramesInPresentationOrder() throws {
-        let url = try XCTUnwrap(Bundle.module.url(forResource: "delayed-frames", withExtension: "mkv"))
+        try assertDrainedFrames("delayed-frames", filters: [], frameCount: 12, fps: 10)
+    }
+
+    func testEOFDrainsBothFieldsOfTheLastInterlacedPicture() throws {
+        try assertDrainedFrames("interlaced", filters: ["yadif=mode=send_field:deint=interlaced"], frameCount: 24, fps: 20)
+    }
+
+    func testSynchronousSeekDirectlyToEOFFinishesAnEmptyTrack() {
+        let track = SyncPlayerItemTrack<VideoVTBFrame>(mediaType: .video, frameCapacity: 2, options: VSOptions())
+        track.decode()
+        track.seek(time: 10)
+        track.finish()
+        XCTAssertTrue(track.isFinished)
+        XCTAssertNil(track.getOutputRender(where: nil))
+    }
+
+    private func assertDrainedFrames(_ resource: String, filters: [String], frameCount: Int, fps: Double) throws {
+        let url = try XCTUnwrap(Bundle.module.url(forResource: resource, withExtension: "mkv"))
         var context: UnsafeMutablePointer<AVFormatContext>?
         XCTAssertEqual(avformat_open_input(&context, url.path, nil, nil), 0)
         let format = try XCTUnwrap(context)
@@ -14,7 +31,8 @@ final class FFmpegDrainTests: XCTestCase {
         let track = try XCTUnwrap(FFmpegAssetTrack(stream: stream))
         let options = VSOptions()
         options.hardwareDecode = false
-        options.isServerPacedStream = true
+        options.isServerPacedStream = filters.isEmpty
+        options.videoFilters = filters
         let decoder = FFmpegDecode(assetTrack: track, options: options)
         defer { decoder.shutdown() }
         var frames: [VideoVTBFrame] = []
@@ -31,13 +49,12 @@ final class FFmpegDrainTests: XCTestCase {
             packet.assetTrack = track
             decoder.decodeFrame(from: packet, completionHandler: receive)
         }
-        XCTAssertLessThan(frames.count, 12, "The fixture must exercise delayed output")
+        XCTAssertLessThan(frames.count, frameCount, "The fixture must exercise delayed output")
         decoder.drain(completionHandler: receive)
-        XCTAssertEqual(frames.count, 12)
+        XCTAssertEqual(frames.count, frameCount)
         let times = frames.map { $0.cmtime.seconds }
-        XCTAssertEqual(times.count, 12)
         for (index, time) in times.enumerated() {
-            XCTAssertEqual(time, Double(index) / 10, accuracy: 0.001)
+            XCTAssertEqual(time, Double(index) / fps, accuracy: 0.001)
         }
     }
 

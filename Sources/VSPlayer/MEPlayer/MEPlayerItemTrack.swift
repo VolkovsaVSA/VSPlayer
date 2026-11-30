@@ -102,7 +102,9 @@ class SyncPlayerItemTrack<Frame: MEFrame>: PlayerItemTrackProtocol, CustomString
     }
 
     func finish() {
-        finishDecoding()
+        // No packet arrived after the seek, so the old decoder has nothing to deliver here.
+        if state == .flush { state = .finished }
+        else if state == .decoding { finishDecoding() }
     }
 
     fileprivate func finishDecoding() {

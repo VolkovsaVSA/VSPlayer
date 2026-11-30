@@ -352,7 +352,6 @@ extension MEPlayerItem {
                         assetTrack.subtitle = subtitle
                         allPlayerItemTracks.append(subtitle)
                     }
-                    assetTrack.seekByBytes = seekByBytes
                     return assetTrack
                 }
             }

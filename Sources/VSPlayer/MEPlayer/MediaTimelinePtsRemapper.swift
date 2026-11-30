@@ -22,24 +22,12 @@ final class MediaTimelinePtsRemapper: @unchecked Sendable {
 
     private let lock = NSLock()
     private var bufferedPlaylist: ClosedRange<CMTime>?
-    private var nextPts: Int64 = 0
-    private var lastOriginalPts: Int64?
-    private var lastHlsFrame: (source: CMTime, playlist: CMTime, presentation: CMTime)?
-    private var cachedFrameDuration: Int64 = 0
-    private var cachedTimebaseDen: Int32 = 0
-    private var cachedTimebaseNum: Int32 = 0
-    private var cachedFps: Float = 0
+    private var lastFrame: (source: Int64, playlist: CMTime?, timestamp: Int64, duration: Int64)?
 
     func reset() {
         lock.lock()
         bufferedPlaylist = nil
-        nextPts = 0
-        lastOriginalPts = nil
-        lastHlsFrame = nil
-        cachedFrameDuration = 0
-        cachedTimebaseDen = 0
-        cachedTimebaseNum = 0
-        cachedFps = 0
+        lastFrame = nil
         lock.unlock()
     }
 
@@ -51,12 +39,9 @@ final class MediaTimelinePtsRemapper: @unchecked Sendable {
     }
 
     func didReadPacket(at time: CMTime?) {
+        guard let time else { return }
         lock.lock()
         defer { lock.unlock() }
-        guard let time else {
-            bufferedPlaylist = nil
-            return
-        }
         // Decode order can put B-frames behind the newest packet already read.
         if let range = bufferedPlaylist {
             bufferedPlaylist = range.lowerBound ... max(range.upperBound, time)
@@ -69,74 +54,55 @@ final class MediaTimelinePtsRemapper: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         if let range = bufferedPlaylist {
-            bufferedPlaylist = min(max(range.lowerBound, time), range.upperBound) ... range.upperBound
+            // Untagged pictures can outlast every measured packet. Resume the ordinary
+            // queue estimate once the measured reserve has actually been consumed.
+            bufferedPlaylist = time > range.upperBound ? nil : max(range.lowerBound, time) ... range.upperBound
         }
     }
 
     func remapFrame(_ frame: VideoVTBFrame, segmentOffset: CMTime? = nil) {
         lock.lock()
         defer { lock.unlock() }
-        let oneFrame = frameDurationTicksLocked(timebase: frame.timebase, fps: frame.fps)
-        let originalPts = frame.timestamp
-        if let segmentOffset {
-            let source = frame.cmtime
-            let playlist = source + segmentOffset
-            frame.playlistTime = playlist
-            var presentation = playlist
-            if let last = lastHlsFrame {
-                // Both clocks agree inside a segment. At a boundary, EXTINF can include
-                // padding, while source PTS can reset or jump across a recording gap.
-                let sourceDelta = source - last.source
-                let playlistDelta = playlist - last.playlist
-                let step = sourceDelta > .zero ? min(sourceDelta, playlistDelta) : playlistDelta
-                presentation = last.presentation + (step > .zero ? step : frame.timebase.cmtime(for: oneFrame))
+        let timebase = frame.timebase
+        let oneFrame = Self.frameDurationTicks(timebase: timebase, fps: frame.fps)
+        let source = frame.timestamp
+        let playlist = segmentOffset.map { frame.cmtime + $0 }
+        frame.playlistTime = playlist
+        var duration = oneFrame
+        if let last = lastFrame {
+            let (delta, overflow) = source.subtractingReportingOverflow(last.source)
+            let advances = last.source != Int64.min && !overflow && delta > 0
+            if advances, delta <= oneFrame * Self.maxPreservedDeltaFrames { duration = delta }
+
+            var step = last.duration
+            if let previous = last.playlist {
+                if let playlist {
+                    // EXTINF bridges a source clock reset; continuous PTS omit padding.
+                    let playlistDelta = timebase.ticks(for: playlist - previous)
+                    let interval = advances ? min(delta, playlistDelta) : playlistDelta
+                    step = interval > 0 ? interval : oneFrame
+                } else {
+                    step = duration
+                    frame.playlistTime = previous + timebase.cmtime(for: step)
+                }
             }
-            lastHlsFrame = (source, playlist, presentation)
-            nextPts = CMTimeConvertScale(presentation, timescale: frame.timebase.den,
-                                         method: .roundTowardZero).value / Int64(frame.timebase.num)
-            if frame.duration <= 0 { frame.duration = oneFrame }
+            let (next, wraps) = last.timestamp.addingReportingOverflow(step)
+            frame.timestamp = wraps ? 0 : next
         } else {
-            frame.duration = durationTicksLocked(originalPts: originalPts, oneFrame: oneFrame)
+            frame.timestamp = playlist.map(timebase.ticks(for:)) ?? 0
         }
-        frame.timestamp = nextPts
-        advanceLocked(by: frame.duration)
-        lastOriginalPts = Self.isUsableTimestamp(originalPts) ? originalPts : nil
+        if playlist == nil {
+            frame.duration = duration
+        } else if frame.duration <= 0 {
+            frame.duration = oneFrame
+        }
+        lastFrame = (source, frame.playlistTime, frame.timestamp, frame.duration)
     }
 
-    /// Restarts the timeline instead of trapping if the accumulation ever leaves `Int64`.
-    private func advanceLocked(by duration: Int64) {
-        let (advanced, overflow) = nextPts.addingReportingOverflow(duration)
-        nextPts = overflow ? 0 : advanced
-    }
-
-    private func durationTicksLocked(originalPts: Int64, oneFrame: Int64) -> Int64 {
-        guard let lastOriginalPts, Self.isUsableTimestamp(originalPts), originalPts > lastOriginalPts else {
-            return oneFrame
-        }
-        let (delta, deltaOverflow) = originalPts.subtractingReportingOverflow(lastOriginalPts)
-        let (maxPreserved, maxPreservedOverflow) = oneFrame.multipliedReportingOverflow(by: Self.maxPreservedDeltaFrames)
-        guard !deltaOverflow, !maxPreservedOverflow, delta <= maxPreserved else {
-            return oneFrame
-        }
-        return max(1, delta)
-    }
-
-    private func frameDurationTicksLocked(timebase: Timebase, fps: Float) -> Int64 {
+    private static func frameDurationTicks(timebase: Timebase, fps: Float) -> Int64 {
         let safeFps = fps.isFinite && fps > 1 ? fps : 1
-        if cachedFrameDuration > 0,
-           cachedTimebaseDen == timebase.den,
-           cachedTimebaseNum == timebase.num,
-           abs(cachedFps - safeFps) < 0.01
-        {
-            return cachedFrameDuration
-        }
-        let secondsPerFrame = 1 / Double(safeFps)
-        let ticks = (secondsPerFrame * Double(timebase.den) / Double(max(timebase.num, 1))).rounded()
-        cachedFrameDuration = Self.clampToFrameDurationTicks(ticks)
-        cachedTimebaseDen = timebase.den
-        cachedTimebaseNum = timebase.num
-        cachedFps = safeFps
-        return cachedFrameDuration
+        let ticks = Double(timebase.den) / (Double(max(timebase.num, 1)) * Double(safeFps))
+        return clampToFrameDurationTicks(ticks.rounded())
     }
 
     /// A broken stream header can yield a non-finite or out-of-range tick count.
@@ -150,8 +116,10 @@ final class MediaTimelinePtsRemapper: @unchecked Sendable {
         return Int64(ticks)
     }
 
-    /// `AV_NOPTS_VALUE`: the demuxer reports no timestamp for this packet, which RTSP sources do.
-    private static func isUsableTimestamp(_ timestamp: Int64) -> Bool {
-        timestamp != Int64.min
+}
+
+private extension Timebase {
+    func ticks(for time: CMTime) -> Int64 {
+        CMTimeConvertScale(time, timescale: den, method: .roundTowardZero).value / Int64(num)
     }
 }

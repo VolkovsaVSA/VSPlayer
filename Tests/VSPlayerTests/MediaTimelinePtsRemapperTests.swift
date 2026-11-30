@@ -72,6 +72,16 @@ final class MediaTimelinePtsRemapperTests: XCTestCase {
         XCTAssertEqual(frames.map(\.timestamp), [180_000, 225_000, 229_500])
     }
 
+    func testMissingSegmentOffsetKeepsOnePresentationClock() {
+        let timeline = MediaTimelinePtsRemapper()
+        let frames = [0, 10, 20, 30].map { frame(Int64($0), denominator: 1_000) }
+        for (index, picture) in frames.enumerated() {
+            timeline.remapFrame(picture, segmentOffset: index == 1 ? nil : .zero)
+        }
+        XCTAssertEqual(frames.map(\.timestamp), [0, 10, 20, 30])
+        XCTAssertEqual(frames.compactMap(\.playlistTime).map(\.seconds), [0, 0.01, 0.02, 0.03])
+    }
+
     func testPaddedSegmentsKeepContinuousSourceTimeAndTimestampResetsFollowThePlaylist() {
         let remapper = MediaTimelinePtsRemapper()
         // A 4s segment has its last picture at 3.4s. The next picture is only 100ms later.
@@ -103,6 +113,10 @@ final class MediaTimelinePtsRemapperTests: XCTestCase {
         timeline.didReadPacket(at: CMTime(value: 14, timescale: 1)) // A reordered B-frame.
 
         let ready = options.playable(capacitys: [track], isFirst: true, isSeek: false)
+        timeline.didReadPacket(at: nil)
+        XCTAssertEqual(timeline.bufferedDuration, 5)
+        timeline.didReadPacket(at: CMTime(value: 15, timescale: 1))
+        XCTAssertTrue(options.playable(capacitys: [track], isFirst: true, isSeek: false).isPlayable)
         XCTAssertEqual(ready.loadedTime, 5)
         XCTAssertTrue(ready.isPlayable)
         XCTAssertEqual(next.seconds, 11) // Presentation omitted two seconds of EXTINF padding.
@@ -112,6 +126,8 @@ final class MediaTimelinePtsRemapperTests: XCTestCase {
         XCTAssertFalse(underrun.isPlayable)
 
         timeline.didReadPacket(at: nil)
+        XCTAssertEqual(timeline.bufferedDuration, 2)
+        timeline.didOutputFrame(at: CMTime(value: 16, timescale: 1))
         XCTAssertNil(timeline.bufferedDuration)
         timeline.didReadPacket(at: CMTime(value: 50, timescale: 1))
         XCTAssertEqual(timeline.bufferedDuration, 0)

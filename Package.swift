@@ -45,5 +45,6 @@ let package = Package(
 package.dependencies += [
     // This fork fixes libshaderc_combined's bundle identifier for App Store validation
     // and exposes the HLS segment timing offset on MPEG-TS video packets.
-    .package(url: "https://github.com/VolkovsaVSA/FFmpegKit.git", exact: "6.1.4"),
+    // Pin the upstream PR until its 6.1.4 tag is published.
+    .package(url: "https://github.com/VolkovsaVSA/FFmpegKit.git", revision: "856c4ae394b7f6ca98b9a24b25f65fce05af712f"),
 ]

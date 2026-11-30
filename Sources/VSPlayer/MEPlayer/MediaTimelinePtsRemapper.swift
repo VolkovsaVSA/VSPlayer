@@ -24,6 +24,7 @@ final class MediaTimelinePtsRemapper: @unchecked Sendable {
     private let lock = NSLock()
     private var nextPts: Int64 = 0
     private var lastOriginalPts: Int64?
+    private var lastHlsFrame: (source: CMTime, playlist: CMTime, presentation: CMTime)?
     private var cachedFrameDuration: Int64 = 0
     private var cachedTimebaseDen: Int32 = 0
     private var cachedTimebaseNum: Int32 = 0
@@ -33,6 +34,7 @@ final class MediaTimelinePtsRemapper: @unchecked Sendable {
         lock.lock()
         nextPts = 0
         lastOriginalPts = nil
+        lastHlsFrame = nil
         cachedFrameDuration = 0
         cachedTimebaseDen = 0
         cachedTimebaseNum = 0
@@ -47,10 +49,19 @@ final class MediaTimelinePtsRemapper: @unchecked Sendable {
         let originalPts = frame.timestamp
         frame.sourceTime = frame.cmtime
         if let segment = frame.hlsSegment {
-            // EXTINF defines the media timeline. Preserve sparse fast-forward frames and
-            // variable frame intervals inside a segment instead of collapsing their PTS.
-            let time = segment.mediaTime + (frame.cmtime - segment.startTime)
-            nextPts = CMTimeConvertScale(time, timescale: frame.timebase.den,
+            let source = frame.cmtime
+            let playlist = segment.mediaTime + (source - segment.startTime)
+            var presentation = playlist
+            if let last = lastHlsFrame {
+                // Both clocks agree inside a segment. At a boundary, EXTINF can include
+                // padding, while source PTS can reset or jump across a recording gap.
+                let sourceDelta = source - last.source
+                let playlistDelta = playlist - last.playlist
+                let step = sourceDelta > .zero ? min(sourceDelta, playlistDelta) : playlistDelta
+                presentation = last.presentation + (step > .zero ? step : frame.timebase.cmtime(for: oneFrame))
+            }
+            lastHlsFrame = (source, playlist, presentation)
+            nextPts = CMTimeConvertScale(presentation, timescale: frame.timebase.den,
                                          method: .roundTowardZero).value / Int64(frame.timebase.num)
             if frame.duration <= 0 { frame.duration = oneFrame }
         } else {

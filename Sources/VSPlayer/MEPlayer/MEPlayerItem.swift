@@ -847,16 +847,6 @@ extension MEPlayerItem: OutputRenderSourceDelegate {
         }
     }
 
-    public func setVideo(frame: VideoVTBFrame) {
-        setVideo(time: frame.cmtime, position: frame.position)
-        let sourceTime = frame.sourceTime ?? frame.cmtime
-        options.onVideoFrameRendered?(VideoFrameTiming(
-            sourceTime: sourceTime,
-            duration: frame.timebase.cmtime(for: frame.duration),
-            hlsSegment: frame.hlsSegment
-        ))
-    }
-
     public func setVideo(time: CMTime, position: Int64) {
 //        print("[video] video interval \(CACurrentMediaTime() - videoClock.lastMediaTime) video diff \(time.seconds - videoClock.time.seconds)")
         videoClock.time = time
@@ -910,7 +900,7 @@ extension MEPlayerItem: OutputRenderSourceDelegate {
         }
         var frame = videoTrack.getOutputRender(where: predicate)
         var droppedInTick = 0
-        if !force, options.isServerPacedStream, options.streamSpeedFactor > 1 {
+        if !force, options.isServerPacedStream {
             // A speed-scaled stream may hold more frames per media-second than the display link
             // can present. Discard, inside the same tick, every frame that is already behind the
             // pacer target; the loop stops on the first frame that is due or still ahead.

@@ -217,7 +217,7 @@ extension MetalPlayView {
                 #endif
                 metalView.draw(pixelBuffer: pixelBuffer, display: options.display, size: size)
             }
-            renderSource?.setVideo(frame: frame)
+            renderSource?.setVideo(time: cmtime, position: frame.position)
         }
     }
 

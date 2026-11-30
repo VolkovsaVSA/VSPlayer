@@ -33,38 +33,17 @@ public protocol OutputRenderSourceDelegate: AnyObject {
     func getAudioOutputRender() -> AudioFrame?
     func setAudio(time: CMTime, position: Int64)
     func setVideo(time: CMTime, position: Int64)
-    func setVideo(frame: VideoVTBFrame)
-}
-
-public extension OutputRenderSourceDelegate {
-    func setVideo(frame: VideoVTBFrame) {
-        setVideo(time: frame.cmtime, position: frame.position)
-    }
-}
-
-/// Timing of a picture submitted to the video output, rather than a polling tick.
-public struct VideoFrameTiming {
-    /// Source presentation time, before any normalization for playback.
-    public let sourceTime: CMTime
-    public let duration: CMTime
-    public let hlsSegment: HlsSegment?
-
-    public init(sourceTime: CMTime, duration: CMTime, hlsSegment: HlsSegment? = nil) {
-        self.sourceTime = sourceTime
-        self.duration = duration
-        self.hlsSegment = hlsSegment
-    }
 }
 
 /// Metadata carried by the actual MPEG-TS packet, retained through decoder reordering.
-public struct HlsSegment: Equatable {
-    public let sequence: Int64
-    public let title: String
-    public let startTime: CMTime
-    public let mediaTime: CMTime
-    public let duration: CMTime
+struct HlsSegment: Equatable {
+    let sequence: Int64
+    let title: String
+    let startTime: CMTime
+    let mediaTime: CMTime
+    let duration: CMTime
 
-    public init(sequence: Int64, title: String, startTime: CMTime, mediaTime: CMTime, duration: CMTime) {
+    init(sequence: Int64, title: String, startTime: CMTime, mediaTime: CMTime, duration: CMTime) {
         self.sequence = sequence
         self.title = title
         self.startTime = startTime

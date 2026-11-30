@@ -3,7 +3,7 @@ import XCTest
 @testable import VSPlayer
 
 final class FFmpegDrainTests: XCTestCase {
-    func testEOFDeliversDelayedBFramesWithTheirSourceTimestamps() throws {
+    func testEOFDeliversDelayedBFramesInPresentationOrder() throws {
         let url = try XCTUnwrap(Bundle.module.url(forResource: "delayed-frames", withExtension: "mkv"))
         var context: UnsafeMutablePointer<AVFormatContext>?
         XCTAssertEqual(avformat_open_input(&context, url.path, nil, nil), 0)
@@ -34,11 +34,26 @@ final class FFmpegDrainTests: XCTestCase {
         XCTAssertLessThan(frames.count, 12, "The fixture must exercise delayed output")
         decoder.drain(completionHandler: receive)
         XCTAssertEqual(frames.count, 12)
-        let times = frames.compactMap { $0.sourceTime?.seconds }
+        let times = frames.map { $0.cmtime.seconds }
         XCTAssertEqual(times.count, 12)
         for (index, time) in times.enumerated() {
             XCTAssertEqual(time, Double(index) / 10, accuracy: 0.001)
         }
+    }
+
+    func testFinishedQueueDrainsOnceAndASeekReopensIt() {
+        let queue = CircularBuffer<VideoVTBFrame>()
+        let frame = VideoVTBFrame(fps: 25, isDovi: false)
+        queue.push(frame)
+        queue.finish()
+        queue.finish()
+        queue.push(frame)
+        XCTAssertTrue(queue.pop(wait: true) === frame)
+        XCTAssertNil(queue.pop(wait: true))
+        queue.flush()
+        XCTAssertFalse(queue.isFinished)
+        queue.push(frame)
+        XCTAssertTrue(queue.pop() === frame)
     }
 
     func testEmptyEOFWakesTheWaitingDecoder() {

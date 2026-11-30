@@ -614,6 +614,9 @@ extension MEPlayerItem {
                     if options.readVideoTime == 0 {
                         options.readVideoTime = CACurrentMediaTime()
                     }
+                    if options.isServerPacedStream {
+                        options.mediaTimelinePtsRemapper.didReadPacket(at: packet.segmentOffset.map { packet.cmtime + $0 })
+                    }
                     videoTrack?.putPacket(packet: packet)
                 } else if first.mediaType == .audio {
                     if options.readAudioTime == 0 {
@@ -960,6 +963,9 @@ extension MEPlayerItem: OutputRenderSourceDelegate {
                     }
                 } while packet != nil
             }
+        }
+        if let time = frame?.playlistTime {
+            options.mediaTimelinePtsRemapper.didOutputFrame(at: time)
         }
         return frame
     }

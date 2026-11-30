@@ -14,7 +14,6 @@ import CoreMedia
 ///
 /// Other server-paced sources keep the bounded PTS-delta fallback: small deltas are
 /// preserved, discontinuities and missing timestamps advance by one nominal frame.
-/// Each picture retains its original presentation time for the application's archive clock.
 final class MediaTimelinePtsRemapper: @unchecked Sendable {
     /// Deltas wider than this many frame slots are treated as segment discontinuities.
     private static let maxPreservedDeltaFrames: Int64 = 2
@@ -22,6 +21,7 @@ final class MediaTimelinePtsRemapper: @unchecked Sendable {
     private static let maxFrameDurationTicks = Int64.max / maxPreservedDeltaFrames
 
     private let lock = NSLock()
+    private var bufferedPlaylist: ClosedRange<CMTime>?
     private var nextPts: Int64 = 0
     private var lastOriginalPts: Int64?
     private var lastHlsFrame: (source: CMTime, playlist: CMTime, presentation: CMTime)?
@@ -32,6 +32,7 @@ final class MediaTimelinePtsRemapper: @unchecked Sendable {
 
     func reset() {
         lock.lock()
+        bufferedPlaylist = nil
         nextPts = 0
         lastOriginalPts = nil
         lastHlsFrame = nil
@@ -42,15 +43,45 @@ final class MediaTimelinePtsRemapper: @unchecked Sendable {
         lock.unlock()
     }
 
-    func remapFrame(_ frame: VideoVTBFrame) {
+    // Both ends use EXTINF time. Presentation time may have discarded padding at earlier joins.
+    var bufferedDuration: TimeInterval? {
+        lock.lock()
+        defer { lock.unlock() }
+        return bufferedPlaylist.map { ($0.upperBound - $0.lowerBound).seconds }
+    }
+
+    func didReadPacket(at time: CMTime?) {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let time else {
+            bufferedPlaylist = nil
+            return
+        }
+        // Decode order can put B-frames behind the newest packet already read.
+        if let range = bufferedPlaylist {
+            bufferedPlaylist = range.lowerBound ... max(range.upperBound, time)
+        } else {
+            bufferedPlaylist = time ... time
+        }
+    }
+
+    func didOutputFrame(at time: CMTime) {
+        lock.lock()
+        defer { lock.unlock() }
+        if let range = bufferedPlaylist {
+            bufferedPlaylist = min(max(range.lowerBound, time), range.upperBound) ... range.upperBound
+        }
+    }
+
+    func remapFrame(_ frame: VideoVTBFrame, segmentOffset: CMTime? = nil) {
         lock.lock()
         defer { lock.unlock() }
         let oneFrame = frameDurationTicksLocked(timebase: frame.timebase, fps: frame.fps)
         let originalPts = frame.timestamp
-        frame.sourceTime = frame.cmtime
-        if let segment = frame.hlsSegment {
+        if let segmentOffset {
             let source = frame.cmtime
-            let playlist = segment.mediaTime + (source - segment.startTime)
+            let playlist = source + segmentOffset
+            frame.playlistTime = playlist
             var presentation = playlist
             if let last = lastHlsFrame {
                 // Both clocks agree inside a segment. At a boundary, EXTINF can include

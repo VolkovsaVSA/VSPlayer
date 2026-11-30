@@ -8,26 +8,27 @@ final class HlsSegmentMetadataTests: XCTestCase {
         let frames = try decode(exportMetadata: true)
         XCTAssertEqual(frames.count, 12)
         for (index, frame) in frames.enumerated() {
-            let segment = try XCTUnwrap(frame.hlsSegment)
-            XCTAssertEqual(segment.sequence, index < 6 ? 41 : 42)
-            XCTAssertTrue(segment.title.contains(index < 6 ? "1700000000750000" : "1700000300250000"))
-            XCTAssertEqual(segment.duration.seconds, 0.6, accuracy: 0.001)
             XCTAssertEqual(frame.cmtime.seconds, Double(index) / 10, accuracy: 0.001)
-            let source = try XCTUnwrap(frame.sourceTime)
-            XCTAssertEqual((source - segment.startTime).seconds, Double(index % 6) / 10, accuracy: 0.001)
-            if index % 6 == 0 { XCTAssertEqual(CMTimeCompare(source, segment.startTime), 0) }
+        }
+    }
+
+    func testUntitledSegmentsPreserveTimeWhenAnIntermediateSegmentCannotBeRead() throws {
+        let frames = try decode(exportMetadata: true, playlist: "skipped")
+        XCTAssertEqual(frames.count, 12)
+        for (index, frame) in frames.enumerated() {
+            let missingDuration = index < 6 ? 0.0 : 1.7
+            XCTAssertEqual(frame.cmtime.seconds, Double(index) / 10 + missingDuration, accuracy: 0.001)
         }
     }
 
     func testUnmodifiedHlsOptionsDoNotExportOrNormalizeSegmentTiming() throws {
         let frames = try decode(exportMetadata: false)
         XCTAssertEqual(frames.count, 12)
-        XCTAssertTrue(frames.allSatisfy { $0.hlsSegment == nil && $0.sourceTime == nil })
         XCTAssertGreaterThan(try XCTUnwrap(frames.last).cmtime.seconds, 20)
     }
 
-    private func decode(exportMetadata: Bool) throws -> [VideoVTBFrame] {
-        let url = try XCTUnwrap(Bundle.module.url(forResource: "segments", withExtension: "m3u8"))
+    private func decode(exportMetadata: Bool, playlist: String = "segments") throws -> [VideoVTBFrame] {
+        let url = try XCTUnwrap(Bundle.module.url(forResource: playlist, withExtension: "m3u8"))
         var context: UnsafeMutablePointer<AVFormatContext>?
         var settings: OpaquePointer?
         if exportMetadata { av_dict_set(&settings, "export_segment_metadata", "1", 0) }

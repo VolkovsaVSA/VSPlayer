@@ -18,6 +18,21 @@ public class CircularBuffer<Item: ObjectQueueItem> {
     private let expanding: Bool
     private let sorted: Bool
     private var destroyed = false
+    private var finished = false
+
+    var isFinished: Bool {
+        condition.lock()
+        defer { condition.unlock() }
+        return finished
+    }
+
+    func finish() {
+        condition.lock()
+        defer { condition.unlock() }
+        finished = true
+        condition.broadcast()
+    }
+
     @inline(__always)
     private var _count: Int { Int(tailIndex &- headIndex) }
     @inline(__always)
@@ -43,7 +58,7 @@ public class CircularBuffer<Item: ObjectQueueItem> {
     public func push(_ value: Item) {
         condition.lock()
         defer { condition.unlock() }
-        if destroyed {
+        if destroyed || finished {
             return
         }
         if _buffer[Int(tailIndex & mask)] != nil {
@@ -88,7 +103,7 @@ public class CircularBuffer<Item: ObjectQueueItem> {
             return nil
         }
         if headIndex == tailIndex {
-            if wait {
+            if wait && !finished {
                 condition.wait()
                 if destroyed || headIndex == tailIndex {
                     return nil
@@ -138,6 +153,7 @@ public class CircularBuffer<Item: ObjectQueueItem> {
     public func flush() {
         condition.lock()
         defer { condition.unlock() }
+        finished = false
         headIndex = 0
         tailIndex = 0
         _buffer.removeAll(keepingCapacity: !destroyed)

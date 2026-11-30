@@ -43,6 +43,7 @@ let package = Package(
 )
 
 package.dependencies += [
-    // Exposes the MPEG-TS segment origin on decoded HLS frames when requested.
-    .package(url: "https://github.com/a-kachurin/FFmpegKit.git", revision: "3f338fc7980d6881e64cf9756b5d5e65bfcd760b"),
+    // This fork fixes libshaderc_combined's bundle identifier for App Store validation
+    // and exposes the HLS segment timing offset on MPEG-TS video packets.
+    .package(url: "https://github.com/VolkovsaVSA/FFmpegKit.git", exact: "6.1.4"),
 ]

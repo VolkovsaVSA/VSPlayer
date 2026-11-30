@@ -35,38 +35,11 @@ public protocol OutputRenderSourceDelegate: AnyObject {
     func setVideo(time: CMTime, position: Int64)
 }
 
-/// Metadata carried by the actual MPEG-TS packet, retained through decoder reordering.
-struct HlsSegment: Equatable {
-    let sequence: Int64
-    let title: String
-    let startTime: CMTime
-    let mediaTime: CMTime
-    let duration: CMTime
-
-    init(sequence: Int64, title: String, startTime: CMTime, mediaTime: CMTime, duration: CMTime) {
-        self.sequence = sequence
-        self.title = title
-        self.startTime = startTime
-        self.mediaTime = mediaTime
-        self.duration = duration
-    }
-
-    init?(metadata: [String: String]) {
-        guard let title = metadata["hls_segment_title"],
-              let sequence = metadata["hls_segment_sequence"].flatMap(Int64.init),
-              let start = metadata["hls_segment_start_pts"].flatMap(Int64.init),
-              let numerator = metadata["hls_segment_time_base_num"].flatMap(Int64.init), numerator > 0,
-              let denominator = metadata["hls_segment_time_base_den"].flatMap(Int32.init), denominator > 0,
-              let media = metadata["hls_segment_media_time_us"].flatMap(Int64.init),
-              let duration = metadata["hls_segment_duration_us"].flatMap(Int64.init)
-        else { return nil }
-        let (value, overflow) = start.multipliedReportingOverflow(by: numerator)
-        guard !overflow else { return nil }
-        self.init(sequence: sequence, title: title,
-                  startTime: CMTime(value: value, timescale: denominator),
-                  mediaTime: CMTime(value: media, timescale: 1_000_000),
-                  duration: CMTime(value: duration, timescale: 1_000_000))
-    }
+/// FFmpeg propagates this packet dictionary entry to the originating decoded frame.
+func hlsSegmentOffset(in metadata: OpaquePointer?) -> CMTime? {
+    guard let value = av_dict_get(metadata, "hls_segment_offset_us", nil, 0)?.pointee.value,
+          let micros = Int64(String(cString: value)) else { return nil }
+    return CMTime(value: micros, timescale: 1_000_000)
 }
 
 protocol CodecCapacityDelegate: AnyObject {
@@ -234,6 +207,15 @@ final class Packet: ObjectQueueItem {
     private(set) var corePacket = av_packet_alloc()
     var timebase: Timebase {
         assetTrack.timebase
+    }
+
+    var segmentOffset: CMTime? {
+        var size = 0
+        guard let data = av_packet_get_side_data(corePacket, AV_PKT_DATA_STRINGS_METADATA, &size) else { return nil }
+        var metadata: OpaquePointer?
+        defer { av_dict_free(&metadata) }
+        guard av_packet_unpack_dictionary(data, size, &metadata) >= 0 else { return nil }
+        return hlsSegmentOffset(in: metadata)
     }
 
     var isKeyFrame: Bool {
@@ -452,8 +434,7 @@ public final class AudioFrame: MEFrame {
 }
 
 public final class VideoVTBFrame: MEFrame {
-    var sourceTime: CMTime?
-    var hlsSegment: HlsSegment?
+    var playlistTime: CMTime?
     public var timebase = Timebase.defaultValue
     // The duration of interlaced video is inaccurate, it is simply halved
     public var duration: Int64 = 0

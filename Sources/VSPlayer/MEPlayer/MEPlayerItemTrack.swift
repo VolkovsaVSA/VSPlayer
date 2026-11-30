@@ -12,7 +12,6 @@ protocol PlayerItemTrackProtocol: CapacityProtocol, AnyObject {
     init(mediaType: AVFoundation.AVMediaType, frameCapacity: UInt8, options: VSOptions)
     // Whether seamless looping is enabled
     var isLoopModel: Bool { get set }
-    var isEndOfFile: Bool { get set }
     var isFinished: Bool { get }
     var delegate: CodecCapacityDelegate? { get set }
     func decode()
@@ -36,7 +35,7 @@ class SyncPlayerItemTrack<Frame: MEFrame>: PlayerItemTrackProtocol, CustomString
     }
 
     var isFinished: Bool { state == .finished }
-    var isEndOfFile: Bool = false
+    var isEndOfFile: Bool { isFinished }
     var packetCount: Int { 0 }
     let description: String
     weak var delegate: CodecCapacityDelegate?
@@ -68,7 +67,6 @@ class SyncPlayerItemTrack<Frame: MEFrame>: PlayerItemTrackProtocol, CustomString
     }
 
     func decode() {
-        isEndOfFile = false
         state = .decoding
     }
 
@@ -78,7 +76,6 @@ class SyncPlayerItemTrack<Frame: MEFrame>: PlayerItemTrackProtocol, CustomString
         } else {
             seekTime = 0
         }
-        isEndOfFile = false
         state = .flush
         outputRenderQueue.flush()
         isLoopModel = false
@@ -105,7 +102,6 @@ class SyncPlayerItemTrack<Frame: MEFrame>: PlayerItemTrackProtocol, CustomString
     }
 
     func finish() {
-        isEndOfFile = true
         finishDecoding()
     }
 
@@ -235,16 +231,13 @@ final class AsyncPlayerItemTrack<Frame: MEFrame>: SyncPlayerItemTrack<Frame> {
         }
     }
 
+    override var isEndOfFile: Bool { packetQueue.isFinished }
+
     override func finish() {
-        guard !isEndOfFile else { return }
-        isEndOfFile = true
-        // A packet without a track marks EOF and wakes the waiting decoder without
-        // discarding any packets already queued ahead of it.
-        packetQueue.push(Packet())
+        packetQueue.finish()
     }
 
     override func decode() {
-        isEndOfFile = false
         guard operationQueue.operationCount == 0 else { return }
         decodeOperation = BlockOperation { [weak self] in
             guard let self else { return }
@@ -272,25 +265,24 @@ final class AsyncPlayerItemTrack<Frame: MEFrame>: SyncPlayerItemTrack<Frame> {
                 decoderMap.values.forEach { $0.doFlushCodec() }
                 state = .decoding
             case .decoding:
-                guard let packet = packetQueue.pop(wait: true), state != .flush, state != .closed else {
-                    continue
-                }
-                if packet.assetTrack == nil {
-                    finishDecoding()
-                } else {
+                let packet = packetQueue.pop(wait: true)
+                guard state == .decoding else { continue }
+                if let packet {
                     autoreleasepool { doDecode(packet: packet) }
+                } else if packetQueue.isFinished {
+                    finishDecoding()
                 }
             }
         }
     }
 
     override func seek(time: TimeInterval) {
-        if decodeOperation.isFinished {
+        super.seek(time: time)
+        packetQueue.flush()
+        loopPacketQueue = nil
+        if decodeOperation?.isFinished == true {
             decode()
         }
-        packetQueue.flush()
-        super.seek(time: time)
-        loopPacketQueue = nil
     }
 
     override func shutdown() {

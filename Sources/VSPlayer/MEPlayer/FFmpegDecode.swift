@@ -156,7 +156,6 @@ class FFmpegDecode: DecodeProtocol {
                     do {
                         var frame = try frameChange.change(avframe: avframe)
                         if let videoFrame = frame as? VideoVTBFrame, let pixelBuffer = videoFrame.corePixelBuffer {
-                            videoFrame.hlsSegment = HlsSegment(metadata: toDictionary(avframe.pointee.metadata))
                             if let pixelBuffer = pixelBuffer as? PixelBuffer {
                                 pixelBuffer.formatDescription = assetTrack.formatDescription
                             }
@@ -181,7 +180,7 @@ class FFmpegDecode: DecodeProtocol {
                         if options.isServerPacedStream, let videoFrame = frame as? VideoVTBFrame {
                             // Decode in source PTS/DTS order. Rewriting packets or assigning
                             // the current packet's PTS to a delayed frame breaks B-frame timing.
-                            options.mediaTimelinePtsRemapper.remapFrame(videoFrame)
+                            options.mediaTimelinePtsRemapper.remapFrame(videoFrame, segmentOffset: hlsSegmentOffset(in: avframe.pointee.metadata))
                         }
                         completionHandler(.success(frame))
                     } catch {

@@ -12,6 +12,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Server-paced MPEG-TS HLS measures its video buffer from the last presented frame to the latest
   packet on the playlist clock. Sparse streams can build a reserve, and padding at segment
   boundaries preserves continuous source timestamps.
+- Audio buffer duration uses the sample rate and samples per frame. Low-rate AAC can resume
+  after an underrun as soon as the configured reserve is available.
 - Closing the packet queue wakes the decoder. At EOF the decoder and video filters drain delayed
   frames, including B-frames and the final deinterlaced frame. Seeking clears the filter history.
 - Filtered video uses the filter output time base. Interlaced cameras using `yadif` now keep

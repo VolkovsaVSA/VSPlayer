@@ -87,11 +87,11 @@ public class FFmpegAssetTrack: MediaPlayerTrack {
         avgFrameRate = Timebase(stream.pointee.avg_frame_rate)
         realFrameRate = Timebase(stream.pointee.r_frame_rate)
         if mediaType == .audio {
-            var frameSize = codecpar.frame_size
-            if frameSize < 1 {
-                frameSize = timebase.den / timebase.num
+            if codecpar.sample_rate > 0, codecpar.frame_size > 0 {
+                nominalFrameRate = Float(codecpar.sample_rate) / Float(codecpar.frame_size)
+            } else {
+                nominalFrameRate = 48
             }
-            nominalFrameRate = max(Float(codecpar.sample_rate / frameSize), 48)
         } else {
             if stream.pointee.duration > 0, stream.pointee.nb_frames > 0, stream.pointee.nb_frames != stream.pointee.duration {
                 nominalFrameRate = Float(stream.pointee.nb_frames) * Float(timebase.den) / Float(stream.pointee.duration) * Float(timebase.num)

@@ -270,7 +270,8 @@ open class VSOptions {
     }
 
     open func audioFrameMaxCount(fps: Float, channelCount: Int) -> UInt8 {
-        let count = (Int(fps) * channelCount) >> 2
+        // Keep enough decoded frames queued even for low-rate audio.
+        let count = (max(48, Int(fps)) * channelCount) >> 2
         if count >= UInt8.max {
             return UInt8.max
         } else {

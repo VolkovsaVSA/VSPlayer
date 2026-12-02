@@ -106,7 +106,7 @@ https://github.com/VolkovsaVSA/VSPlayer
 
 Library product to add to your app target: **VSPlayer**.
 
-The upcoming **0.1.10** release uses FFmpegKit **6.1.4** for MPEG-TS HLS segment timing
+**0.1.10** uses FFmpegKit **6.1.4** for MPEG-TS HLS segment timing
 and the App Store-compatible `libshaderc_combined` bundle identifier.
 
 ### Xcode
@@ -117,8 +117,6 @@ and the App Store-compatible `libshaderc_combined` bundle identifier.
 4. Add the **VSPlayer** product to your application target.
 
 ### `Package.swift` dependency rules
-
-The examples below apply after the `0.1.10` tag is published. Until then, `0.1.9` is the latest release.
 
 Pin to an **exact version** for reproducible builds:
 

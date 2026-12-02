@@ -43,6 +43,7 @@ class VideoToolboxDecode: DecodeProtocol {
                 ._EnableAsynchronousDecompression,
             ]
             var flagOut = VTDecodeInfoFlags.frameDropped
+            let segmentOffset = options.isServerPacedStream ? try packet.segmentOffset : nil
             let timestamp = packet.timestamp
             let packetFlags = corePacket.flags
             let duration = corePacket.duration
@@ -74,6 +75,9 @@ class VideoToolboxDecode: DecodeProtocol {
                 frame.duration = duration
                 frame.size = size
                 self.lastPosition += frame.duration
+                if self.options.isServerPacedStream {
+                    self.options.mediaTimelinePtsRemapper.remapFrame(frame, segmentOffset: segmentOffset)
+                }
                 completionHandler(.success(frame))
             }
             if status == noErr {
@@ -91,6 +95,11 @@ class VideoToolboxDecode: DecodeProtocol {
         } catch {
             completionHandler(.failure(error))
         }
+    }
+
+    func drain(completionHandler _: @escaping (Result<MEFrame, Error>) -> Void) {
+        VTDecompressionSessionFinishDelayedFrames(session.decompressionSession)
+        VTDecompressionSessionWaitForAsynchronousFrames(session.decompressionSession)
     }
 
     func doFlushCodec() {

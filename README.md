@@ -106,10 +106,8 @@ https://github.com/VolkovsaVSA/VSPlayer
 
 Library product to add to your app target: **VSPlayer**.
 
-The package pulls in
-[`VolkovsaVSA/FFmpegKit`](https://github.com/VolkovsaVSA/FFmpegKit) at exactly **6.1.3**
-as a transitive dependency. That fork only fixes an invalid `CFBundleIdentifier` in the
-prebuilt `libshaderc_combined` framework; FFmpeg binaries match upstream 6.1.3.
+The upcoming **0.1.10** release uses FFmpegKit **6.1.4** for MPEG-TS HLS segment timing
+and the App Store-compatible `libshaderc_combined` bundle identifier.
 
 ### Xcode
 
@@ -120,27 +118,29 @@ prebuilt `libshaderc_combined` framework; FFmpeg binaries match upstream 6.1.3.
 
 ### `Package.swift` dependency rules
 
-Pin to an **exact version** when you need reproducible builds and controlled upgrades:
+The examples below apply after the `0.1.10` tag is published. Until then, `0.1.9` is the latest release.
+
+Pin to an **exact version** for reproducible builds:
 
 ```swift
 dependencies: [
-    .package(url: "https://github.com/VolkovsaVSA/VSPlayer", exact: "0.1.9"),
+    .package(url: "https://github.com/VolkovsaVSA/VSPlayer", exact: "0.1.10"),
 ]
 ```
 
-Allow **patch and minor** updates within the same major line (`0.1.9` … `< 0.2.0`):
+Allow **patch and minor** updates within the same major line (`0.1.10` … `< 0.2.0`):
 
 ```swift
 dependencies: [
-    .package(url: "https://github.com/VolkovsaVSA/VSPlayer", .upToNextMinor(from: "0.1.9")),
+    .package(url: "https://github.com/VolkovsaVSA/VSPlayer", .upToNextMinor(from: "0.1.10")),
 ]
 ```
 
-Allow **minor and major** updates within the next major line (`0.1.9` … `< 1.0.0`):
+Allow **minor and major** updates within the next major line (`0.1.10` … `< 1.0.0`):
 
 ```swift
 dependencies: [
-    .package(url: "https://github.com/VolkovsaVSA/VSPlayer", .upToNextMajor(from: "0.1.9")),
+    .package(url: "https://github.com/VolkovsaVSA/VSPlayer", .upToNextMajor(from: "0.1.10")),
 ]
 ```
 

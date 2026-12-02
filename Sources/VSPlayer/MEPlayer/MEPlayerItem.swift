@@ -38,7 +38,7 @@ public final class MEPlayerItem: Sendable {
     private var rateDiagnostics = PlaybackRateDiagnostics()
     private var allPlayerItemTracks = [PlayerItemTrackProtocol]()
     private var maxFrameDuration = 10.0
-    private var videoAudioTracks = [CapacityProtocol]()
+    private var videoAudioTracks = [PlayerItemTrackProtocol]()
     private var videoTrack: SyncPlayerItemTrack<VideoVTBFrame>?
     private var audioTrack: SyncPlayerItemTrack<AudioFrame>?
     private(set) var assetTracks = [FFmpegAssetTrack]()
@@ -241,15 +241,10 @@ extension MEPlayerItem {
         options.findTime = CACurrentMediaTime()
         options.formatName = String(cString: formatCtx.pointee.iformat.pointee.name)
         seekByBytes = (flags & AVFMT_NO_BYTE_SEEK == 0) && (flags & AVFMT_TS_DISCONT != 0) && options.formatName != "ogg"
-        if options.isServerPacedStream {
-            startTime = .zero
-            videoClock.time = startTime
-            audioClock.time = startTime
-        } else if formatCtx.pointee.start_time != Int64.min {
-            startTime = CMTime(value: formatCtx.pointee.start_time, timescale: AV_TIME_BASE)
-            videoClock.time = startTime
-            audioClock.time = startTime
-        }
+        startTime = options.isServerPacedStream || formatCtx.pointee.start_time == Int64.min
+            ? .zero : CMTime(value: formatCtx.pointee.start_time, timescale: AV_TIME_BASE)
+        videoClock.time = startTime
+        audioClock.time = startTime
         options.mediaTimelinePtsRemapper.reset()
         options.mediaTimelinePacer.reset()
         rateDiagnostics.reset()
@@ -357,7 +352,6 @@ extension MEPlayerItem {
                         assetTrack.subtitle = subtitle
                         allPlayerItemTracks.append(subtitle)
                     }
-                    assetTrack.seekByBytes = seekByBytes
                     return assetTrack
                 }
             }
@@ -576,20 +570,20 @@ extension MEPlayerItem {
                 state = .reading
             } else if state == .reading {
                 autoreleasepool {
-                    _ = reading()
+                    reading()
                 }
             }
         }
     }
 
-    private func reading() -> Int32 {
+    private func reading() {
         let packet = Packet()
         guard let corePacket = packet.corePacket else {
-            return 0
+            return
         }
         let readResult = av_read_frame(formatCtx, corePacket)
         if state == .closed {
-            return 0
+            return
         }
         if readResult == 0 {
             if let outputFormatCtx, let formatCtx {
@@ -610,17 +604,23 @@ extension MEPlayerItem {
                 }
             }
             if corePacket.pointee.size <= 0 {
-                return 0
+                return
             }
             let first = assetTracks.first { $0.trackID == corePacket.pointee.stream_index }
             if let first, first.isEnabled {
                 packet.assetTrack = first
                 if first.mediaType == .video {
-                    if options.isServerPacedStream {
-                        options.mediaTimelinePtsRemapper.remapPacket(packet)
-                    }
                     if options.readVideoTime == 0 {
                         options.readVideoTime = CACurrentMediaTime()
+                    }
+                    if options.isServerPacedStream {
+                        do {
+                            let offset = try packet.segmentOffset
+                            options.mediaTimelinePtsRemapper.didReadPacket(at: offset.map { packet.cmtime + $0 })
+                        } catch {
+                            self.error = error as NSError
+                            return
+                        }
                     }
                     videoTrack?.putPacket(packet: packet)
                 } else if first.mediaType == .audio {
@@ -638,7 +638,7 @@ extension MEPlayerItem {
                     allPlayerItemTracks.forEach { $0.isLoopModel = true }
                     _ = av_seek_frame(formatCtx, -1, startTime.value, AVSEEK_FLAG_BACKWARD)
                 } else {
-                    allPlayerItemTracks.forEach { $0.isEndOfFile = true }
+                    allPlayerItemTracks.forEach { $0.finish() }
                     state = .finished
                 }
             } else {
@@ -646,7 +646,6 @@ extension MEPlayerItem {
                 error = .init(errorCode: .readFrame, avErrorCode: readResult)
             }
         }
-        return readResult
     }
 
     private func pause() {
@@ -791,7 +790,7 @@ extension MEPlayerItem: CodecCapacityDelegate {
         if track.mediaType == .audio {
             isAudioStalled = true
         }
-        let allSatisfy = videoAudioTracks.allSatisfy { $0.isEndOfFile && $0.frameCount == 0 && $0.packetCount == 0 }
+        let allSatisfy = videoAudioTracks.allSatisfy { $0.isFinished && $0.frameCount == 0 && $0.packetCount == 0 }
         if allSatisfy {
             delegate?.sourceDidFinished()
             timer.fireDate = Date.distantFuture
@@ -968,6 +967,9 @@ extension MEPlayerItem: OutputRenderSourceDelegate {
                     }
                 } while packet != nil
             }
+        }
+        if let time = frame?.playlistTime {
+            options.mediaTimelinePtsRemapper.didOutputFrame(at: time)
         }
         return frame
     }

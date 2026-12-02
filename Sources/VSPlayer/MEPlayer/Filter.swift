@@ -18,28 +18,33 @@ class MEFilter {
     private let isAudio: Bool
     private var params = AVBufferSrcParameters()
     private let nominalFrameRate: Float
-    deinit {
-        graph?.pointee.opaque = nil
-        avfilter_graph_free(&graph)
-    }
+    deinit { reset() }
 
-    public init(timebase: Timebase, isAudio: Bool, nominalFrameRate: Float, options: VSOptions) {
-        graph = avfilter_graph_alloc()
-        graph?.pointee.opaque = Unmanaged.passUnretained(options).toOpaque()
+    init(timebase: Timebase, isAudio: Bool, nominalFrameRate: Float) {
         self.timebase = timebase
         self.isAudio = isAudio
         self.nominalFrameRate = nominalFrameRate
     }
 
-    private func setup(filters: String) -> Bool {
-        var inputs = avfilter_inout_alloc()
-        var outputs = avfilter_inout_alloc()
-        var ret = avfilter_graph_parse2(graph, filters, &inputs, &outputs)
-        guard ret >= 0, let graph, let inputs, let outputs else {
+    func reset() {
+        graph?.pointee.opaque = nil
+        avfilter_graph_free(&graph)
+        bufferSrcContext = nil
+        bufferSinkContext = nil
+    }
+
+    private func setup(filters: String, options: VSOptions) -> Bool {
+        graph = avfilter_graph_alloc()
+        guard let graph else { return false }
+        graph.pointee.opaque = Unmanaged.passUnretained(options).toOpaque()
+        var inputs: UnsafeMutablePointer<AVFilterInOut>?
+        var outputs: UnsafeMutablePointer<AVFilterInOut>?
+        defer {
             avfilter_inout_free(&inputs)
             avfilter_inout_free(&outputs)
-            return false
         }
+        var ret = avfilter_graph_parse2(graph, filters, &inputs, &outputs)
+        guard ret >= 0, let inputs, let outputs else { return false }
         let bufferSink = avfilter_get_by_name(isAudio ? "abuffersink" : "buffersink")
         ret = avfilter_graph_create_filter(&bufferSinkContext, bufferSink, "out", nil, nil, graph)
         guard ret >= 0 else { return false }
@@ -55,51 +60,9 @@ class MEFilter {
         guard ret >= 0 else { return false }
         if let ctx = params.hw_frames_ctx {
             let framesCtxData = UnsafeMutableRawPointer(ctx.pointee.data).bindMemory(to: AVHWFramesContext.self, capacity: 1)
-            inputs.pointee.filter_ctx.pointee.hw_device_ctx = framesCtxData.pointee.device_ref
-//                    outputs.pointee.filter_ctx.pointee.hw_device_ctx = framesCtxData.pointee.device_ref
-//                    bufferSrcContext?.pointee.hw_device_ctx = framesCtxData.pointee.device_ref
-//                    bufferSinkContext?.pointee.hw_device_ctx = framesCtxData.pointee.device_ref
+            inputs.pointee.filter_ctx.pointee.hw_device_ctx = av_buffer_ref(framesCtxData.pointee.device_ref)
         }
-        ret = avfilter_graph_config(graph, nil)
-        guard ret >= 0 else { return false }
-        return true
-    }
-
-    private func setup2(filters: String) -> Bool {
-        guard let graph else {
-            return false
-        }
-        let bufferName = isAudio ? "abuffer" : "buffer"
-        let bufferSrc = avfilter_get_by_name(bufferName)
-        var ret = avfilter_graph_create_filter(&bufferSrcContext, bufferSrc, "ksplayer_\(bufferName)", params.arg, nil, graph)
-        av_buffersrc_parameters_set(bufferSrcContext, &params)
-        let bufferSink = avfilter_get_by_name(bufferName + "sink")
-        ret = avfilter_graph_create_filter(&bufferSinkContext, bufferSink, "ksplayer_\(bufferName)sink", nil, nil, graph)
-        guard ret >= 0 else { return false }
-        //        av_opt_set_int_list(bufferSinkContext, "pix_fmts", [AV_PIX_FMT_GRAY8, AV_PIX_FMT_NONE] AV_PIX_FMT_NONE,AV_OPT_SEARCH_CHILDREN)
-        var inputs = avfilter_inout_alloc()
-        var outputs = avfilter_inout_alloc()
-        outputs?.pointee.name = strdup("in")
-        outputs?.pointee.filter_ctx = bufferSrcContext
-        outputs?.pointee.pad_idx = 0
-        outputs?.pointee.next = nil
-        inputs?.pointee.name = strdup("out")
-        inputs?.pointee.filter_ctx = bufferSinkContext
-        inputs?.pointee.pad_idx = 0
-        inputs?.pointee.next = nil
-        let filterNb = Int(graph.pointee.nb_filters)
-        ret = avfilter_graph_parse_ptr(graph, filters, &inputs, &outputs, nil)
-        guard ret >= 0 else {
-            avfilter_inout_free(&inputs)
-            avfilter_inout_free(&outputs)
-            return false
-        }
-        for i in 0 ..< Int(graph.pointee.nb_filters) - filterNb {
-            swap(&graph.pointee.filters[i], &graph.pointee.filters[i + filterNb])
-        }
-        ret = avfilter_graph_config(graph, nil)
-        guard ret >= 0 else { return false }
-        return true
+        return avfilter_graph_config(graph, nil) >= 0
     }
 
     public func filter(options: VSOptions, inputFrame: UnsafeMutablePointer<AVFrame>, completionHandler: (UnsafeMutablePointer<AVFrame>) -> Void) {
@@ -113,6 +76,7 @@ class MEFilter {
             filters = options.videoFilters.joined(separator: ",")
         }
         guard !filters.isEmpty else {
+            if graph != nil { reset() }
             completionHandler(inputFrame)
             return
         }
@@ -123,28 +87,43 @@ class MEFilter {
         params.height = inputFrame.pointee.height
         params.sample_aspect_ratio = inputFrame.pointee.sample_aspect_ratio
         params.frame_rate = AVRational(num: 1, den: Int32(nominalFrameRate))
-        if let ctx = inputFrame.pointee.hw_frames_ctx {
-            params.hw_frames_ctx = av_buffer_ref(ctx)
-        }
+        params.hw_frames_ctx = inputFrame.pointee.hw_frames_ctx
         params.sample_rate = inputFrame.pointee.sample_rate
         params.ch_layout = inputFrame.pointee.ch_layout
-        if self.params != params || self.filters != filters {
+        if graph == nil || self.params != params || self.filters != filters {
+            reset()
             self.params = params
             self.filters = filters
-            if !setup(filters: filters) {
+            if !setup(filters: filters, options: options) {
+                reset()
                 completionHandler(inputFrame)
                 return
             }
         }
-        let ret = av_buffersrc_add_frame_flags(bufferSrcContext, inputFrame, 0)
-        if ret < 0 {
-            return
+        if av_buffersrc_add_frame_flags(bufferSrcContext, inputFrame, 0) >= 0 {
+            readOutput(into: inputFrame, completionHandler: completionHandler)
         }
-        while av_buffersink_get_frame_flags(bufferSinkContext, inputFrame, 0) >= 0 {
-//                timebase = Timebase(av_buffersink_get_time_base(bufferSinkContext))
-            completionHandler(inputFrame)
-            // av_frame_unref must be called, otherwise memory will leak.
-            av_frame_unref(inputFrame)
+    }
+
+    func finish(into frame: UnsafeMutablePointer<AVFrame>, completionHandler: (UnsafeMutablePointer<AVFrame>) -> Void) {
+        guard let bufferSrcContext else { return }
+        defer { reset() }
+        if av_buffersrc_add_frame_flags(bufferSrcContext, nil, 0) >= 0 {
+            readOutput(into: frame, completionHandler: completionHandler)
+        }
+    }
+
+    private func readOutput(into frame: UnsafeMutablePointer<AVFrame>, completionHandler: (UnsafeMutablePointer<AVFrame>) -> Void) {
+        let outputTimeBase = av_buffersink_get_time_base(bufferSinkContext)
+        while av_buffersink_get_frame_flags(bufferSinkContext, frame, 0) >= 0 {
+            // Filters such as yadif assign a distinct presentation time to each output field.
+            if frame.pointee.pts != Int64.min {
+                frame.pointee.pts = av_rescale_q(frame.pointee.pts, outputTimeBase, timebase.rational)
+                frame.pointee.best_effort_timestamp = frame.pointee.pts
+            }
+            frame.pointee.duration = av_rescale_q(frame.pointee.duration, outputTimeBase, timebase.rational)
+            completionHandler(frame)
+            av_frame_unref(frame)
         }
     }
 }

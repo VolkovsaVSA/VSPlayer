@@ -1,0 +1,9 @@
+#EXTM3U
+#EXT-X-VERSION:3
+#EXT-X-TARGETDURATION:1
+#EXT-X-MEDIA-SEQUENCE:41
+#EXTINF:0.6,{"timestamp":1700000000750000,"speed":1}
+hls-first.ts
+#EXTINF:0.6,{"timestamp":1700000300250000,"speed":6}
+hls-second.ts
+#EXT-X-ENDLIST

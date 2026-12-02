@@ -11,22 +11,22 @@ import Libavcodec
 
 class FFmpegDecode: DecodeProtocol {
     private let options: VSOptions
+    private let assetTrack: FFmpegAssetTrack
     private var coreFrame: UnsafeMutablePointer<AVFrame>? = av_frame_alloc()
     private var codecContext: UnsafeMutablePointer<AVCodecContext>?
     private var bestEffortTimestamp = Int64(0)
     private let frameChange: FrameChange
     private let filter: MEFilter
-    private let seekByBytes: Bool
     required init(assetTrack: FFmpegAssetTrack, options: VSOptions) {
         self.options = options
-        seekByBytes = assetTrack.seekByBytes
+        self.assetTrack = assetTrack
         do {
             codecContext = try assetTrack.createContext(options: options)
         } catch {
             VSLog(error as CustomStringConvertible)
         }
         codecContext?.pointee.time_base = assetTrack.timebase.rational
-        filter = MEFilter(timebase: assetTrack.timebase, isAudio: assetTrack.mediaType == .audio, nominalFrameRate: assetTrack.nominalFrameRate, options: options)
+        filter = MEFilter(timebase: assetTrack.timebase, isAudio: assetTrack.mediaType == .audio, nominalFrameRate: assetTrack.nominalFrameRate)
         if assetTrack.mediaType == .video {
             frameChange = VideoSwresample(fps: assetTrack.nominalFrameRate, isDovi: assetTrack.dovi != nil)
         } else {
@@ -39,159 +39,162 @@ class FFmpegDecode: DecodeProtocol {
             return
         }
         // properties only becomes FF_CODEC_PROPERTY_CLOSED_CAPTIONS after avcodec_send_packet
-        if packet.assetTrack.mediaType == .video {
-            if Int32(codecContext.pointee.properties) & FF_CODEC_PROPERTY_CLOSED_CAPTIONS != 0, packet.assetTrack.closedCaptionsTrack == nil {
+        if assetTrack.mediaType == .video {
+            if Int32(codecContext.pointee.properties) & FF_CODEC_PROPERTY_CLOSED_CAPTIONS != 0, assetTrack.closedCaptionsTrack == nil {
                 var codecpar = AVCodecParameters()
                 codecpar.codec_type = AVMEDIA_TYPE_SUBTITLE
                 codecpar.codec_id = AV_CODEC_ID_EIA_608
                 if let subtitleAssetTrack = FFmpegAssetTrack(codecpar: codecpar) {
                     subtitleAssetTrack.name = "Closed Captions"
-                    subtitleAssetTrack.startTime = packet.assetTrack.startTime
-                    subtitleAssetTrack.timebase = packet.assetTrack.timebase
+                    subtitleAssetTrack.startTime = assetTrack.startTime
+                    subtitleAssetTrack.timebase = assetTrack.timebase
                     let subtitle = SyncPlayerItemTrack<SubtitleFrame>(mediaType: .subtitle, frameCapacity: 255, options: options)
                     subtitleAssetTrack.subtitle = subtitle
-                    packet.assetTrack.closedCaptionsTrack = subtitleAssetTrack
+                    assetTrack.closedCaptionsTrack = subtitleAssetTrack
                     subtitle.decode()
                 }
             }
         }
-        while true {
-            let result = avcodec_receive_frame(codecContext, coreFrame)
-            if result == 0, let inputFrame = coreFrame {
-                var displayData: MasteringDisplayMetadata?
-                var contentData: ContentLightMetadata?
-                var ambientViewingEnvironment: AmbientViewingEnvironment?
-                // side_data is lost after the filter, so it is handled here
-                if inputFrame.pointee.nb_side_data > 0 {
-                    for i in 0 ..< inputFrame.pointee.nb_side_data {
-                        if let sideData = inputFrame.pointee.side_data[Int(i)]?.pointee {
-                            if sideData.type == AV_FRAME_DATA_A53_CC {
-                                if let closedCaptionsTrack = packet.assetTrack.closedCaptionsTrack,
-                                   let subtitle = closedCaptionsTrack.subtitle
-                                {
-                                    let closedCaptionsPacket = Packet()
-                                    if let corePacket = packet.corePacket {
-                                        closedCaptionsPacket.corePacket?.pointee.pts = corePacket.pointee.pts
-                                        closedCaptionsPacket.corePacket?.pointee.dts = corePacket.pointee.dts
-                                        closedCaptionsPacket.corePacket?.pointee.pos = corePacket.pointee.pos
-                                        closedCaptionsPacket.corePacket?.pointee.time_base = corePacket.pointee.time_base
-                                        closedCaptionsPacket.corePacket?.pointee.stream_index = corePacket.pointee.stream_index
-                                    }
-                                    closedCaptionsPacket.corePacket?.pointee.flags |= AV_PKT_FLAG_KEY
-                                    closedCaptionsPacket.corePacket?.pointee.size = Int32(sideData.size)
-                                    let buffer = av_buffer_ref(sideData.buf)
-                                    closedCaptionsPacket.corePacket?.pointee.data = buffer?.pointee.data
-                                    closedCaptionsPacket.corePacket?.pointee.buf = buffer
-                                    closedCaptionsPacket.assetTrack = closedCaptionsTrack
-                                    subtitle.putPacket(packet: closedCaptionsPacket)
+        receiveFrames(packet: packet, completionHandler: completionHandler)
+    }
+
+    func drain(completionHandler: @escaping (Result<MEFrame, Error>) -> Void) {
+        guard let codecContext else { return }
+        // EOF must release delayed pictures; flush_buffers would discard them.
+        let result = avcodec_send_packet(codecContext, nil)
+        guard result >= 0 || result == AVError.eof.code else {
+            completionHandler(.failure(NSError(errorCode: .codecVideoReceiveFrame, avErrorCode: result)))
+            return
+        }
+        receiveFrames(packet: nil, completionHandler: completionHandler)
+    }
+
+    private func receiveFrames(packet: Packet?, completionHandler: @escaping (Result<MEFrame, Error>) -> Void) {
+        guard let codecContext else { return }
+        while let inputFrame = coreFrame {
+            let result = avcodec_receive_frame(codecContext, inputFrame)
+            if result == AVError.tryAgain.code { return }
+            if result < 0, result != AVError.eof.code {
+                let error = NSError(errorCode: assetTrack.mediaType == .audio ? .codecAudioReceiveFrame : .codecVideoReceiveFrame, avErrorCode: result)
+                VSLog(error)
+                completionHandler(.failure(error))
+                return
+            }
+            var displayData: MasteringDisplayMetadata?
+            var contentData: ContentLightMetadata?
+            var ambientViewingEnvironment: AmbientViewingEnvironment?
+            // side_data is lost after the filter, so it is handled here
+            if inputFrame.pointee.nb_side_data > 0 {
+                for i in 0 ..< inputFrame.pointee.nb_side_data {
+                    if let sideData = inputFrame.pointee.side_data[Int(i)]?.pointee {
+                        if sideData.type == AV_FRAME_DATA_A53_CC {
+                            if let closedCaptionsTrack = assetTrack.closedCaptionsTrack,
+                               let subtitle = closedCaptionsTrack.subtitle
+                            {
+                                let closedCaptionsPacket = Packet()
+                                if let corePacket = packet?.corePacket {
+                                    closedCaptionsPacket.corePacket?.pointee.pts = corePacket.pointee.pts
+                                    closedCaptionsPacket.corePacket?.pointee.dts = corePacket.pointee.dts
+                                    closedCaptionsPacket.corePacket?.pointee.pos = corePacket.pointee.pos
+                                    closedCaptionsPacket.corePacket?.pointee.time_base = corePacket.pointee.time_base
+                                    closedCaptionsPacket.corePacket?.pointee.stream_index = corePacket.pointee.stream_index
                                 }
-                            } else if sideData.type == AV_FRAME_DATA_SEI_UNREGISTERED {
-                                let size = sideData.size
-                                if size > AV_UUID_LEN {
-                                    let str = String(cString: sideData.data.advanced(by: Int(AV_UUID_LEN)))
-                                    options.sei(string: str)
-                                }
-                            } else if sideData.type == AV_FRAME_DATA_DOVI_RPU_BUFFER {
-                                let data = sideData.data.withMemoryRebound(to: [UInt8].self, capacity: 1) { $0 }
-                            } else if sideData.type == AV_FRAME_DATA_DOVI_METADATA { // AVDOVIMetadata
-                                let data = sideData.data.withMemoryRebound(to: AVDOVIMetadata.self, capacity: 1) { $0 }
-                                let header = av_dovi_get_header(data)
-                                let mapping = av_dovi_get_mapping(data)
-                                let color = av_dovi_get_color(data)
+                                closedCaptionsPacket.corePacket?.pointee.flags |= AV_PKT_FLAG_KEY
+                                closedCaptionsPacket.corePacket?.pointee.size = Int32(sideData.size)
+                                let buffer = av_buffer_ref(sideData.buf)
+                                closedCaptionsPacket.corePacket?.pointee.data = buffer?.pointee.data
+                                closedCaptionsPacket.corePacket?.pointee.buf = buffer
+                                closedCaptionsPacket.assetTrack = closedCaptionsTrack
+                                subtitle.putPacket(packet: closedCaptionsPacket)
+                            }
+                        } else if sideData.type == AV_FRAME_DATA_SEI_UNREGISTERED {
+                            let size = sideData.size
+                            if size > AV_UUID_LEN {
+                                let str = String(cString: sideData.data.advanced(by: Int(AV_UUID_LEN)))
+                                options.sei(string: str)
+                            }
+                        } else if sideData.type == AV_FRAME_DATA_DOVI_RPU_BUFFER {
+                            let data = sideData.data.withMemoryRebound(to: [UInt8].self, capacity: 1) { $0 }
+                        } else if sideData.type == AV_FRAME_DATA_DOVI_METADATA { // AVDOVIMetadata
+                            let data = sideData.data.withMemoryRebound(to: AVDOVIMetadata.self, capacity: 1) { $0 }
+                            let header = av_dovi_get_header(data)
+                            let mapping = av_dovi_get_mapping(data)
+                            let color = av_dovi_get_color(data)
 //                                frame.corePixelBuffer?.transferFunction = kCVImageBufferTransferFunction_ITU_R_2020
-                            } else if sideData.type == AV_FRAME_DATA_DYNAMIC_HDR_PLUS { // AVDynamicHDRPlus
-                                let data = sideData.data.withMemoryRebound(to: AVDynamicHDRPlus.self, capacity: 1) { $0 }.pointee
-                            } else if sideData.type == AV_FRAME_DATA_DYNAMIC_HDR_VIVID { // AVDynamicHDRVivid
-                                let data = sideData.data.withMemoryRebound(to: AVDynamicHDRVivid.self, capacity: 1) { $0 }.pointee
-                            } else if sideData.type == AV_FRAME_DATA_MASTERING_DISPLAY_METADATA {
-                                let data = sideData.data.withMemoryRebound(to: AVMasteringDisplayMetadata.self, capacity: 1) { $0 }.pointee
-                                displayData = MasteringDisplayMetadata(
-                                    display_primaries_r_x: UInt16(data.display_primaries.0.0.num).bigEndian,
-                                    display_primaries_r_y: UInt16(data.display_primaries.0.1.num).bigEndian,
-                                    display_primaries_g_x: UInt16(data.display_primaries.1.0.num).bigEndian,
-                                    display_primaries_g_y: UInt16(data.display_primaries.1.1.num).bigEndian,
-                                    display_primaries_b_x: UInt16(data.display_primaries.2.1.num).bigEndian,
-                                    display_primaries_b_y: UInt16(data.display_primaries.2.1.num).bigEndian,
-                                    white_point_x: UInt16(data.white_point.0.num).bigEndian,
-                                    white_point_y: UInt16(data.white_point.1.num).bigEndian,
-                                    minLuminance: UInt32(data.min_luminance.num).bigEndian,
-                                    maxLuminance: UInt32(data.max_luminance.num).bigEndian
-                                )
-                            } else if sideData.type == AV_FRAME_DATA_CONTENT_LIGHT_LEVEL {
-                                let data = sideData.data.withMemoryRebound(to: AVContentLightMetadata.self, capacity: 1) { $0 }.pointee
-                                contentData = ContentLightMetadata(
-                                    MaxCLL: UInt16(data.MaxCLL).bigEndian,
-                                    MaxFALL: UInt16(data.MaxFALL).bigEndian
-                                )
-                            } else if sideData.type == AV_FRAME_DATA_AMBIENT_VIEWING_ENVIRONMENT {
-                                let data = sideData.data.withMemoryRebound(to: AVAmbientViewingEnvironment.self, capacity: 1) { $0 }.pointee
-                                ambientViewingEnvironment = AmbientViewingEnvironment(
-                                    ambient_illuminance: UInt32(data.ambient_illuminance.num).bigEndian,
-                                    ambient_light_x: UInt16(data.ambient_light_x.num).bigEndian,
-                                    ambient_light_y: UInt16(data.ambient_light_y.num).bigEndian
-                                )
-                            }
-                        }
-                    }
-                }
-                filter.filter(options: options, inputFrame: inputFrame) { avframe in
-                    do {
-                        var frame = try frameChange.change(avframe: avframe)
-                        if let videoFrame = frame as? VideoVTBFrame, let pixelBuffer = videoFrame.corePixelBuffer {
-                            if let pixelBuffer = pixelBuffer as? PixelBuffer {
-                                pixelBuffer.formatDescription = packet.assetTrack.formatDescription
-                            }
-                            if displayData != nil || contentData != nil || ambientViewingEnvironment != nil {
-                                videoFrame.edrMetaData = EDRMetaData(displayData: displayData, contentData: contentData, ambientViewingEnvironment: ambientViewingEnvironment)
-                            }
-                        }
-                        frame.timebase = filter.timebase
-                        //                frame.timebase = Timebase(avframe.pointee.time_base)
-                        frame.size = packet.size
-                        frame.position = packet.position
-                        frame.duration = avframe.pointee.duration
-                        if frame.duration == 0, avframe.pointee.sample_rate != 0, frame.timebase.num != 0 {
-                            frame.duration = Int64(avframe.pointee.nb_samples) * Int64(frame.timebase.den) / (Int64(avframe.pointee.sample_rate) * Int64(frame.timebase.num))
-                        }
-                        if options.isServerPacedStream, packet.assetTrack.mediaType == .video {
-                            let remapped = options.mediaTimelinePtsRemapper.timestampForDecodedFrame(
-                                packet: packet,
-                                fallbackDuration: frame.duration
+                        } else if sideData.type == AV_FRAME_DATA_DYNAMIC_HDR_PLUS { // AVDynamicHDRPlus
+                            let data = sideData.data.withMemoryRebound(to: AVDynamicHDRPlus.self, capacity: 1) { $0 }.pointee
+                        } else if sideData.type == AV_FRAME_DATA_DYNAMIC_HDR_VIVID { // AVDynamicHDRVivid
+                            let data = sideData.data.withMemoryRebound(to: AVDynamicHDRVivid.self, capacity: 1) { $0 }.pointee
+                        } else if sideData.type == AV_FRAME_DATA_MASTERING_DISPLAY_METADATA {
+                            let data = sideData.data.withMemoryRebound(to: AVMasteringDisplayMetadata.self, capacity: 1) { $0 }.pointee
+                            displayData = MasteringDisplayMetadata(
+                                display_primaries_r_x: UInt16(data.display_primaries.0.0.num).bigEndian,
+                                display_primaries_r_y: UInt16(data.display_primaries.0.1.num).bigEndian,
+                                display_primaries_g_x: UInt16(data.display_primaries.1.0.num).bigEndian,
+                                display_primaries_g_y: UInt16(data.display_primaries.1.1.num).bigEndian,
+                                display_primaries_b_x: UInt16(data.display_primaries.2.1.num).bigEndian,
+                                display_primaries_b_y: UInt16(data.display_primaries.2.1.num).bigEndian,
+                                white_point_x: UInt16(data.white_point.0.num).bigEndian,
+                                white_point_y: UInt16(data.white_point.1.num).bigEndian,
+                                minLuminance: UInt32(data.min_luminance.num).bigEndian,
+                                maxLuminance: UInt32(data.max_luminance.num).bigEndian
                             )
-                            frame.timestamp = remapped.timestamp
-                            frame.duration = remapped.duration
-                            bestEffortTimestamp = remapped.timestamp &+ remapped.duration
-                        } else {
-                            var timestamp = avframe.pointee.best_effort_timestamp
-                            if timestamp < 0 {
-                                timestamp = avframe.pointee.pts
-                            }
-                            if timestamp < 0 {
-                                timestamp = avframe.pointee.pkt_dts
-                            }
-                            if timestamp < 0 {
-                                timestamp = bestEffortTimestamp
-                            }
-                            frame.timestamp = timestamp
-                            bestEffortTimestamp = timestamp &+ frame.duration
+                        } else if sideData.type == AV_FRAME_DATA_CONTENT_LIGHT_LEVEL {
+                            let data = sideData.data.withMemoryRebound(to: AVContentLightMetadata.self, capacity: 1) { $0 }.pointee
+                            contentData = ContentLightMetadata(
+                                MaxCLL: UInt16(data.MaxCLL).bigEndian,
+                                MaxFALL: UInt16(data.MaxFALL).bigEndian
+                            )
+                        } else if sideData.type == AV_FRAME_DATA_AMBIENT_VIEWING_ENVIRONMENT {
+                            let data = sideData.data.withMemoryRebound(to: AVAmbientViewingEnvironment.self, capacity: 1) { $0 }.pointee
+                            ambientViewingEnvironment = AmbientViewingEnvironment(
+                                ambient_illuminance: UInt32(data.ambient_illuminance.num).bigEndian,
+                                ambient_light_x: UInt16(data.ambient_light_x.num).bigEndian,
+                                ambient_light_y: UInt16(data.ambient_light_y.num).bigEndian
+                            )
                         }
-                        completionHandler(.success(frame))
-                    } catch {
-                        completionHandler(.failure(error))
                     }
                 }
-            } else {
-                if result == AVError.eof.code {
-                    avcodec_flush_buffers(codecContext)
-                    break
-                } else if result == AVError.tryAgain.code {
-                    break
-                } else {
-                    let error = NSError(errorCode: packet.assetTrack.mediaType == .audio ? .codecAudioReceiveFrame : .codecVideoReceiveFrame, avErrorCode: result)
-                    VSLog(error)
+            }
+            let output: (UnsafeMutablePointer<AVFrame>) -> Void = { [self] avframe in
+                do {
+                    var frame = try frameChange.change(avframe: avframe)
+                    if let videoFrame = frame as? VideoVTBFrame, let pixelBuffer = videoFrame.corePixelBuffer {
+                        if let pixelBuffer = pixelBuffer as? PixelBuffer {
+                            pixelBuffer.formatDescription = assetTrack.formatDescription
+                        }
+                        if displayData != nil || contentData != nil || ambientViewingEnvironment != nil {
+                            videoFrame.edrMetaData = EDRMetaData(displayData: displayData, contentData: contentData, ambientViewingEnvironment: ambientViewingEnvironment)
+                        }
+                    }
+                    frame.timebase = filter.timebase
+                    frame.size = packet?.size ?? 0
+                    frame.position = packet?.position ?? -1
+                    frame.duration = avframe.pointee.duration
+                    if frame.duration == 0, avframe.pointee.sample_rate != 0, frame.timebase.num != 0 {
+                        frame.duration = Int64(avframe.pointee.nb_samples) * Int64(frame.timebase.den) / (Int64(avframe.pointee.sample_rate) * Int64(frame.timebase.num))
+                    }
+                    var timestamp = avframe.pointee.best_effort_timestamp
+                    if timestamp < 0 { timestamp = avframe.pointee.pts }
+                    if timestamp < 0 { timestamp = avframe.pointee.pkt_dts }
+                    if timestamp < 0 { timestamp = bestEffortTimestamp }
+                    frame.timestamp = timestamp
+                    bestEffortTimestamp = timestamp &+ frame.duration
+                    if options.isServerPacedStream, let videoFrame = frame as? VideoVTBFrame {
+                        // Decode in source PTS/DTS order. Rewriting packets or assigning
+                        // the current packet's PTS to a delayed frame breaks B-frame timing.
+                        options.mediaTimelinePtsRemapper.remapFrame(videoFrame, segmentOffset: hlsSegmentOffset(in: avframe.pointee.metadata))
+                    }
+                    completionHandler(.success(frame))
+                } catch {
                     completionHandler(.failure(error))
                 }
             }
+            if result == AVError.eof.code {
+                filter.finish(into: inputFrame, completionHandler: output)
+                return
+            }
+            filter.filter(options: options, inputFrame: inputFrame, completionHandler: output)
         }
     }
 
@@ -199,6 +202,7 @@ class FFmpegDecode: DecodeProtocol {
         bestEffortTimestamp = Int64(0)
         // Has to be flushed after a seek, otherwise the decoder may still be buffered and return data from the previous seek.
         avcodec_flush_buffers(codecContext)
+        filter.reset()
     }
 
     func shutdown() {
@@ -208,9 +212,6 @@ class FFmpegDecode: DecodeProtocol {
     }
 
     func decode() {
-        bestEffortTimestamp = Int64(0)
-        if codecContext != nil {
-            avcodec_flush_buffers(codecContext)
-        }
+        if codecContext != nil { doFlushCodec() }
     }
 }

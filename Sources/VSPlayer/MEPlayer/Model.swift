@@ -210,12 +210,17 @@ final class Packet: ObjectQueueItem {
     }
 
     var segmentOffset: CMTime? {
-        var size = 0
-        guard let data = av_packet_get_side_data(corePacket, AV_PKT_DATA_STRINGS_METADATA, &size) else { return nil }
-        var metadata: OpaquePointer?
-        defer { av_dict_free(&metadata) }
-        guard av_packet_unpack_dictionary(data, size, &metadata) >= 0 else { return nil }
-        return hlsSegmentOffset(in: metadata)
+        get throws {
+            var size = 0
+            guard let data = av_packet_get_side_data(corePacket, AV_PKT_DATA_STRINGS_METADATA, &size) else { return nil }
+            var metadata: OpaquePointer?
+            defer { av_dict_free(&metadata) }
+            guard av_packet_unpack_dictionary(data, size, &metadata) >= 0 else { return nil }
+            if av_dict_get(metadata, "hls_timeline_unanchored", nil, 0) != nil {
+                throw NSError(errorCode: .hlsTimelineLost)
+            }
+            return hlsSegmentOffset(in: metadata)
+        }
     }
 
     var isKeyFrame: Bool {

@@ -242,6 +242,7 @@ public enum VSPlayerErrorCode: Int {
     case subtitleUnParse
     case subtitleFormatUnSupport
     case subtitleParamsEmpty
+    case hlsTimelineLost
 }
 
 extension VSPlayerErrorCode: CustomStringConvertible {
@@ -279,6 +280,8 @@ extension VSPlayerErrorCode: CustomStringConvertible {
             return "Current subtitle format is not supported"
         case .subtitleParamsEmpty:
             return "Subtitle Params is empty"
+        case .hlsTimelineLost:
+            return "The HLS playlist advanced past its known timeline"
         case .auidoSwrInit:
             return "swr_init swrContext fail"
         default:

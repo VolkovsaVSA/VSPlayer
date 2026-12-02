@@ -43,7 +43,7 @@ class VideoToolboxDecode: DecodeProtocol {
                 ._EnableAsynchronousDecompression,
             ]
             var flagOut = VTDecodeInfoFlags.frameDropped
-            let segmentOffset = options.isServerPacedStream ? packet.segmentOffset : nil
+            let segmentOffset = options.isServerPacedStream ? try packet.segmentOffset : nil
             let timestamp = packet.timestamp
             let packetFlags = corePacket.flags
             let duration = corePacket.duration

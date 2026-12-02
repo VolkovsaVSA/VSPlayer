@@ -570,20 +570,20 @@ extension MEPlayerItem {
                 state = .reading
             } else if state == .reading {
                 autoreleasepool {
-                    _ = reading()
+                    reading()
                 }
             }
         }
     }
 
-    private func reading() -> Int32 {
+    private func reading() {
         let packet = Packet()
         guard let corePacket = packet.corePacket else {
-            return 0
+            return
         }
         let readResult = av_read_frame(formatCtx, corePacket)
         if state == .closed {
-            return 0
+            return
         }
         if readResult == 0 {
             if let outputFormatCtx, let formatCtx {
@@ -604,7 +604,7 @@ extension MEPlayerItem {
                 }
             }
             if corePacket.pointee.size <= 0 {
-                return 0
+                return
             }
             let first = assetTracks.first { $0.trackID == corePacket.pointee.stream_index }
             if let first, first.isEnabled {
@@ -614,7 +614,13 @@ extension MEPlayerItem {
                         options.readVideoTime = CACurrentMediaTime()
                     }
                     if options.isServerPacedStream {
-                        options.mediaTimelinePtsRemapper.didReadPacket(at: packet.segmentOffset.map { packet.cmtime + $0 })
+                        do {
+                            let offset = try packet.segmentOffset
+                            options.mediaTimelinePtsRemapper.didReadPacket(at: offset.map { packet.cmtime + $0 })
+                        } catch {
+                            self.error = error as NSError
+                            return
+                        }
                     }
                     videoTrack?.putPacket(packet: packet)
                 } else if first.mediaType == .audio {
@@ -640,7 +646,6 @@ extension MEPlayerItem {
                 error = .init(errorCode: .readFrame, avErrorCode: readResult)
             }
         }
-        return readResult
     }
 
     private func pause() {

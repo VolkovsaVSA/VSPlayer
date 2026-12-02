@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A server-paced MPEG-TS HLS session reports `hlsTimelineLost` when a playlist update skips
+  unknown segment durations. The caller can reopen at its last confirmed position.
 - Server-paced MPEG-TS HLS measures its video buffer from the last presented frame to the latest
   packet on the playlist clock. Sparse streams can build a reserve, and padding at segment
   boundaries preserves continuous source timestamps.

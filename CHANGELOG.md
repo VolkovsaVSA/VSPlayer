@@ -5,6 +5,22 @@ All notable changes to VSPlayer are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.1.10 (unreleased)
+
+### Fixed
+
+- A server-paced MPEG-TS HLS session reports `hlsTimelineLost` when a playlist update skips
+  unknown segment durations. The caller can reopen at its last confirmed position.
+- Server-paced MPEG-TS HLS measures its video buffer from the last presented frame to the latest
+  packet on the playlist clock. Sparse streams can build a reserve, and padding at segment
+  boundaries preserves continuous source timestamps.
+- Audio buffer duration uses the sample rate and samples per frame. Low-rate AAC can resume
+  after an underrun as soon as the configured reserve is available.
+- Closing the packet queue wakes the decoder. At EOF the decoder and video filters drain delayed
+  frames, including B-frames and the final deinterlaced frame. Seeking clears the filter history.
+- Filtered video uses the filter output time base. Interlaced cameras using `yadif` now keep
+  the correct playback speed. Hardware filter contexts are released when the graph is replaced.
+
 ## [0.1.9] - 2026-11-05
 
 ### Fixed

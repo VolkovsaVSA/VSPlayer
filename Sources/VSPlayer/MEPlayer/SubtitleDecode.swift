@@ -75,6 +75,8 @@ class SubtitleDecode: DecodeProtocol {
         avsubtitle_free(&subtitle)
     }
 
+    func drain(completionHandler _: @escaping (Result<MEFrame, Error>) -> Void) {}
+
     func doFlushCodec() {}
 
     func shutdown() {

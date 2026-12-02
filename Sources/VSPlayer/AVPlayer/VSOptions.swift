@@ -185,7 +185,12 @@ open class VSOptions {
         let packetCount = capacitys.map(\.packetCount).min() ?? 0
         let frameCount = capacitys.map(\.frameCount).min() ?? 0
         let isEndOfFile = capacitys.allSatisfy(\.isEndOfFile)
-        let loadedTime = capacitys.map(\.loadedTime).min() ?? 0
+        let bufferedVideo = isServerPacedStream ? mediaTimelinePtsRemapper.bufferedDuration : nil
+        func bufferedTime(_ capacity: CapacityProtocol) -> TimeInterval {
+            if capacity.mediaType == .video, let bufferedVideo { return bufferedVideo }
+            return capacity.loadedTime
+        }
+        let loadedTime = capacitys.map(bufferedTime).min() ?? 0
         let progress = preferredForwardBufferDuration == 0 ? 100 : loadedTime * 100.0 / preferredForwardBufferDuration
         let isPlayable = capacitys.allSatisfy { capacity in
             if capacity.isEndOfFile && capacity.packetCount == 0 {
@@ -206,11 +211,11 @@ open class VSOptions {
                     if isFirst {
                         return true
                     } else {
-                        return capacity.loadedTime >= self.preferredForwardBufferDuration / 2
+                        return bufferedTime(capacity) >= self.preferredForwardBufferDuration / 2
                     }
                 }
             }
-            return capacity.loadedTime >= self.preferredForwardBufferDuration
+            return bufferedTime(capacity) >= self.preferredForwardBufferDuration
         }
         return LoadingState(loadedTime: loadedTime, progress: progress, packetCount: packetCount,
                             frameCount: frameCount, isEndOfFile: isEndOfFile, isPlayable: isPlayable,
@@ -265,7 +270,8 @@ open class VSOptions {
     }
 
     open func audioFrameMaxCount(fps: Float, channelCount: Int) -> UInt8 {
-        let count = (Int(fps) * channelCount) >> 2
+        // Keep enough decoded frames queued even for low-rate audio.
+        let count = (max(48, Int(fps)) * channelCount) >> 2
         if count >= UInt8.max {
             return UInt8.max
         } else {
